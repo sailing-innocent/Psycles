@@ -256,7 +256,8 @@ template<typename SchedulerConfig>
     const auto enabled = path.staged_surface_sorting &&
                          surface_count != 0u &&
                          (!path.scene->geometries.empty() ||
-                          !path.scene->curve_geometries.empty());
+                          !path.scene->curve_geometries.empty() ||
+                          !path.scene->phasetree_geometries.empty());
     if (!enabled) { return false; }
     validate_surface_sort_hint_abi(coroutine);
     scheduler_config.hint_range = surface_count;

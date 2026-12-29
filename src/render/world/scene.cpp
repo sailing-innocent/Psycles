@@ -534,7 +534,8 @@ CompiledSceneDataResult compile_scene_data(
         .caustics_caster_tri_count = caustics_caster_tri_count,
         .caustics_caster_obj_count = caustics_caster_obj_count,
         .bindless_slots =
-            (snapshot.geometries.size() + snapshot.curve_geometries.size()) *
+            (snapshot.geometries.size() + snapshot.curve_geometries.size() +
+             snapshot.phasetree_geometries.size()) *
             geometry_bindless_stride,
     };
     auto pass_memory = plan_integrator_memory({
@@ -547,13 +548,15 @@ CompiledSceneDataResult compile_scene_data(
         data->has_subsurface, data->kernel_shader_count()});
     // The post-upload quote runs after the source snapshot is released.
     // Keep only the two source facts. Re-evaluate device-dependent state.
-    const bool source_has_curves = !snapshot.curve_geometries.empty();
+    const bool source_has_curves_or_phasetree =
+        !snapshot.curve_geometries.empty() || !snapshot.phasetree_geometries.empty();
     const bool transparent_or_holdout =
         initial_render.transparent_background || data->may_have_holdout(&snapshot);
     const auto compute_stage0_aux =
         [&data, &initial_render, &options, frames, film_pixels,
-         source_has_curves, transparent_or_holdout](const scheduler::ReplayStages &replay) noexcept {
-          const bool pure_diff = data->has_pure_diffuse_surfaces_only(source_has_curves);
+         source_has_curves_or_phasetree, transparent_or_holdout](const scheduler::ReplayStages &replay) noexcept {
+          const bool pure_diff =
+              data->has_pure_diffuse_surfaces_only(source_has_curves_or_phasetree);
           return planned_auxiliary_coro_frame_bytes(
               AuxiliaryCoroFrameRequest{
                   .memory = {data->device, initial_render.integrator.integrator_config,
@@ -728,7 +731,8 @@ CompiledSceneDataResult compile_scene_data(
                    r.default_tangent_triangles, r.random_per_island_triangles);
     }
     const auto fixed_geometry_slots =
-        (snapshot.geometries.size() + snapshot.curve_geometries.size()) *
+        (snapshot.geometries.size() + snapshot.curve_geometries.size() +
+         snapshot.phasetree_geometries.size()) *
         geometry_bindless_stride;
     auto bindless_slots = std::max<std::size_t>(fixed_geometry_slots, 1u);
     if (std::any_of(snapshot.geometries.begin(), snapshot.geometries.end(),
