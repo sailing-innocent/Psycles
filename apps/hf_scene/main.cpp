@@ -445,6 +445,7 @@ void read_vec3_into(yyjson_val *arr, float dst[3], float d0 = 0.0f, float d1 = 0
     if (s == "SCULPT_GROOVE_RING" || s == "GROOVE_RING") return static_cast<std::uint32_t>(Op::sculpt_groove_ring);
     if (s == "SCULPT_GLAZE_FRACTURE" || s == "GLAZE_FRACTURE") return static_cast<std::uint32_t>(Op::sculpt_glaze_fracture);
     if (s == "SCULPT_PAINT_PATCH" || s == "PAINT_PATCH") return static_cast<std::uint32_t>(Op::sculpt_paint_patch);
+    if (s == "SCULPT_REVOLVE_PROFILE" || s == "REVOLVE_PROFILE") return static_cast<std::uint32_t>(Op::sculpt_revolve_profile);
     if (s == "PT_LAYERED" || s == "LAYERED") return static_cast<std::uint32_t>(Op::pt_layered);
     if (s == "PT_SMOOTH_LAYERED" || s == "SMOOTH_LAYERED") return static_cast<std::uint32_t>(Op::pt_smooth_layered);
     if (s == "PT_SHRINK" || s == "SHRINK") return static_cast<std::uint32_t>(Op::pt_shrink);
@@ -937,6 +938,7 @@ struct LoadedHfScene {
             p.fracture_crack_deposit = opt_float(craft, "fracture_crack_deposit", p.fracture_crack_deposit);
             p.weather_env_map_image_id = register_craft_png(opt_str(craft, "weather_env_map_path", ""));
             p.weather_wear_map_image_id = register_craft_png(opt_str(craft, "weather_wear_map_path", ""));
+            p.weather_uv_mode = opt_str(craft, "weather_uv_mode", p.weather_uv_mode);
             p.weather_map_r_max_m = opt_float(craft, "weather_map_r_max_m", p.weather_map_r_max_m);
             p.weather_exposure_strength = opt_float(craft, "weather_exposure_strength", p.weather_exposure_strength);
             p.weather_runoff_strength = opt_float(craft, "weather_runoff_strength", p.weather_runoff_strength);
@@ -1011,6 +1013,24 @@ struct LoadedHfScene {
             a6.hat07_runoff_strength = opt_float(g6, "hat07_runoff_strength", a6.hat07_runoff_strength);
             a6.hat07_deposit_strength = opt_float(g6, "hat07_deposit_strength", a6.hat07_deposit_strength);
             a6.hat07_rub_strength = opt_float(g6, "hat07_rub_strength", a6.hat07_rub_strength);
+            if (yyjson_obj_get(g6, "mottle_deep_color_linear")) {
+                a6.mottle_deep_color = opt_vec3(g6, "mottle_deep_color_linear", a6.base_color);
+            }
+            if (yyjson_obj_get(g6, "mottle_light_color_linear")) {
+                a6.mottle_light_color = opt_vec3(g6, "mottle_light_color_linear", a6.base_color);
+            }
+            if (yyjson_obj_get(g6, "fog_color_linear")) {
+                a6.fog_color = opt_vec3(g6, "fog_color_linear", a6.base_color);
+            }
+            if (yyjson_obj_get(g6, "runoff_rim_color_linear")) {
+                a6.runoff_rim_color = opt_vec3(g6, "runoff_rim_color_linear", {0.105f, 0.065f, 0.026f});
+            }
+            if (yyjson_obj_get(g6, "rub_color_linear")) {
+                a6.rub_color = opt_vec3(g6, "rub_color_linear", {0.50f, 0.36f, 0.17f});
+            }
+            if (yyjson_obj_get(g6, "deposit_color_linear")) {
+                a6.deposit_color = opt_vec3(g6, "deposit_color_linear", {0.165f, 0.125f, 0.072f});
+            }
         }
         const MaterialId mid{next_id++};
         mat_params.emplace(p.name, p);
@@ -1354,6 +1374,88 @@ struct LoadedHfScene {
                 }
                 if (n_isl_v >= 3u) {
                     emit_v6(isl_arr, n_isl_v, n_isl_ops);
+                }
+                continue;
+            }
+            if (op_name == "SCULPT_REVOLVE_PROFILE" || op_name == "REVOLVE_PROFILE") {
+                yyjson_val *verts_arr = req_arr(od, "vertices", "SCULPT_REVOLVE_PROFILE");
+                const std::size_t n_verts = yyjson_arr_size(verts_arr);
+                if (n_verts < 3u || n_verts > 128u) {
+                    throw std::runtime_error{"SCULPT_REVOLVE_PROFILE vertex count must be in [3, 128]"};
+                }
+                const auto rev_ph = static_cast<std::uint32_t>(std::clamp(opt_int(od, "phase", 0), 0, 7));
+                used_phases[rev_ph] = true;
+                const std::size_t n_poly_ops = (n_verts + 2u) / 3u;
+                const std::size_t total_data_ops = 2u + n_poly_ops;
+                const float lip_b = std::max(opt_float(od, "lip_bound", 1.0f), 1.0f);
+
+                PhaseTreeOpDesc hdr0{};
+                hdr0.op_code = static_cast<std::uint32_t>(PhaseTreeOpCode::sculpt_revolve_profile);
+                hdr0.combine_op = static_cast<std::uint32_t>(total_data_ops);
+                hdr0.mat_id = rev_ph | (static_cast<std::uint32_t>(n_verts) << 8u);
+                hdr0.aux = (1u << 31u);
+                hdr0.p0 = {
+                    opt_float(od, "r_a2_m", 0.0f),
+                    opt_float(od, "r_phi2_rad", 0.0f),
+                    opt_float(od, "r_a3_m", 0.0f),
+                    opt_float(od, "r_phi3_rad", 0.0f)};
+                hdr0.p1 = {
+                    opt_float(od, "y_b2_m", 0.0f),
+                    opt_float(od, "y_psi2_rad", 0.0f),
+                    opt_float(od, "y_b3_m", 0.0f),
+                    opt_float(od, "y_psi3_rad", 0.0f)};
+                hdr0.p2 = {
+                    opt_float(od, "r_env_m", 0.025f),
+                    opt_float(od, "y_env_lo_m", 0.02f),
+                    opt_float(od, "y_env_hi_m", 0.06f),
+                    1.0f / lip_b};
+                pt.ops.push_back(hdr0);
+
+                PhaseTreeOpDesc hdr1{};
+                hdr1.op_code = static_cast<std::uint32_t>(PhaseTreeOpCode::sculpt_revolve_profile);
+                float cpos[3]{0.0f, 0.0f, 0.0f};
+                read_vec3_into(yyjson_obj_get(od, "pos"), cpos);
+                hdr1.p0 = {cpos[0], cpos[1], cpos[2], opt_float(od, "total_arc_length_m", 0.30f)};
+                hdr1.p1 = {
+                    opt_float(od, "throw_spacing_m", 0.004f),
+                    opt_float(od, "throw_amp_m", 0.0f),
+                    opt_float(od, "throw_s_lo", 0.0f),
+                    opt_float(od, "throw_s_hi", 0.0f)};
+                hdr1.p2 = {
+                    opt_float(od, "trim_spacing_m", 0.003f),
+                    opt_float(od, "trim_amp_m", 0.0f),
+                    opt_float(od, "trim_s_lo", 0.0f),
+                    opt_float(od, "trim_s_hi", 0.0f)};
+                pt.ops.push_back(hdr1);
+
+                PhaseTreeOpDesc hdr2{};
+                hdr2.op_code = static_cast<std::uint32_t>(PhaseTreeOpCode::sculpt_revolve_profile);
+                hdr2.p0 = {
+                    opt_float(od, "trim_chatter_freq", 0.0f),
+                    opt_float(od, "trim_chatter_amp", 0.0f),
+                    opt_float(od, "r_max_bb", 0.25f),
+                    opt_float(od, "y_min_bb", -0.05f)};
+                hdr2.p1 = {opt_float(od, "y_max_bb", 0.25f), 0.0f, 0.0f, 0.0f};
+                pt.ops.push_back(hdr2);
+
+                for (std::size_t c = 0u; c < n_poly_ops; ++c) {
+                    PhaseTreeOpDesc dop{};
+                    dop.op_code = static_cast<std::uint32_t>(PhaseTreeOpCode::sculpt_revolve_profile);
+                    for (std::size_t l = 0u; l < 3u; ++l) {
+                        const std::size_t vi = c * 3u + l;
+                        if (vi >= n_verts) { break; }
+                        yyjson_val *ptv = yyjson_arr_get(verts_arr, vi);
+                        auto &dst = (l == 0u) ? dop.p0 : ((l == 1u) ? dop.p1 : dop.p2);
+                        dst[0] = static_cast<float>(yyjson_get_num(yyjson_arr_get(ptv, 0u)));
+                        dst[1] = static_cast<float>(yyjson_get_num(yyjson_arr_get(ptv, 1u)));
+                        dst[2] = (yyjson_arr_size(ptv) >= 3u)
+                                     ? static_cast<float>(yyjson_get_num(yyjson_arr_get(ptv, 2u)))
+                                     : 0.0f;
+                        dst[3] = (yyjson_arr_size(ptv) >= 4u)
+                                     ? static_cast<float>(yyjson_get_num(yyjson_arr_get(ptv, 3u)))
+                                     : 0.0f;
+                    }
+                    pt.ops.push_back(dop);
                 }
                 continue;
             }

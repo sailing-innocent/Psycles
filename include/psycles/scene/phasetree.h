@@ -45,6 +45,7 @@ enum class PhaseTreeOpCode : std::uint32_t {
     sculpt_groove_ring = 25u,
     sculpt_glaze_fracture = 26u,
     sculpt_paint_patch = 27u,
+    sculpt_revolve_profile = 28u,
 
     pt_layered = 32u,
     pt_smooth_layered = 33u,

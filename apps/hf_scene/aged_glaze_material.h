@@ -7,6 +7,7 @@
 #include <psycles/scene/shader_graph.h>
 
 #include <cstdint>
+#include <optional>
 #include <string>
 
 namespace psycles::apps::hf {
@@ -90,6 +91,14 @@ struct AgedGlaze06Params {
     float hat07_runoff_strength{0.0f};
     float hat07_deposit_strength{0.0f};
     float hat07_rub_strength{0.0f};
+
+    // Spike 3: Optional custom glaze palette overrides (defaults preserve exact 07 yellow hat!)
+    std::optional<Vec3f> mottle_deep_color;
+    std::optional<Vec3f> mottle_light_color;
+    std::optional<Vec3f> fog_color;
+    std::optional<Vec3f> runoff_rim_color;
+    std::optional<Vec3f> rub_color;
+    std::optional<Vec3f> deposit_color;
 
     // Legacy A0 reference inputs (used ONLY for exact A0 BSDF diagnostic readout without editing 05)
     float a0_brush_scale{38.0f};

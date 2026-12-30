@@ -967,6 +967,116 @@ struct Top2Phases {
     return paint_fn(p_work, d_sub, op_buf, hdr_idx);
 }
 
+// Spike 3: Generic closed 2D meridian profile revolution primitive (`SCULPT_REVOLVE_PROFILE`)
+// with optional non-circular HarmonicMod, pottery-wheel ThrowingRings, lower-belly TrimmingMarks,
+// exact 1-Lipschitz polygon distance + verified conservative Lipschitz divisor, and continuous
+// non-overlapping parametric surface UV `(u_theta, s_arc_norm)` separating inner vs outer walls!
+// Returns `Float4(d_safe, u_theta, s_arc_norm, pool_depth_m)`.
+[[nodiscard]] Float4 eval_revolve_profile_sdf(
+    Expr<luisa::float3> p_work,
+    const BufferVar<PhaseTreeOpGpu> &op_buf,
+    Expr<luisa::uint> hdr_idx) noexcept {
+    const auto rev_fn = core::device::record_once([]() noexcept {
+        Callable fn{[](Float3 pw, BufferVar<PhaseTreeOpGpu> buf, UInt h_idx) noexcept -> Float4 {
+            constexpr float kTwoPi = 6.28318530718f;
+            const Var<PhaseTreeOpGpu> hdr0 = buf.read(h_idx);
+            const Var<PhaseTreeOpGpu> hdr1 = buf.read(h_idx + 1u);
+            const Var<PhaseTreeOpGpu> hdr2 = buf.read(h_idx + 2u);
+            const UInt n_verts = (hdr0.meta.z >> 8u) & 0xFFu;
+            const Float3 lp = pw - hdr1.p0.xyz();
+            const Float r = length(lp.xz());
+            const Float theta = select(0.0f, atan2(lp.x, lp.z), r > 1.0e-7f);
+            const Float u_theta = clamp(theta * (1.0f / kTwoPi) + 0.5f, 0.0f, 1.0f);
+
+            const Float r_env = max(hdr0.p2.x, 1.0e-4f);
+            const Float env_r = smoothstep(0.0f, r_env, r);
+            const Float dr = (hdr0.p0.x * cos(2.0f * theta - hdr0.p0.y) +
+                              hdr0.p0.z * cos(3.0f * theta - hdr0.p0.w)) * env_r;
+            const Float r_eff = max(r - dr, 0.0f);
+
+            const Float y_lo = hdr0.p2.y;
+            const Float y_hi = max(hdr0.p2.z, y_lo + 1.0e-4f);
+            const Float env_y = smoothstep(y_lo, y_hi, lp.y);
+            const Float dy = (hdr0.p1.x * cos(2.0f * theta - hdr0.p1.y) +
+                              hdr0.p1.z * cos(3.0f * theta - hdr0.p1.w)) * env_y;
+            const Float y_eff = lp.y - dy;
+
+            const UInt poly_base = h_idx + 3u;
+            const Float2 q = make_float2(r_eff, y_eff);
+            const Float r_wind = max(r_eff, 1.0e-6f);
+            Float d2_min = 1.0e12f;
+            Float best_s = 0.0f;
+            Float best_pool = 0.0f;
+            Float sgn = 1.0f;
+            Float4 v_prev = pt_read_poly4d_v3(buf, poly_base, n_verts - 1u);
+            $for(vi, n_verts) {
+                const Float4 v_cur = pt_read_poly4d_v3(buf, poly_base, vi);
+                const Float2 e = v_cur.xy() - v_prev.xy();
+                const Float2 a = q - v_prev.xy();
+                const Bool is_axis_edge = (v_prev.x <= 1.0e-5f) & (v_cur.x <= 1.0e-5f);
+                $if(!is_axis_edge) {
+                    const Float t = clamp(dot(a, e) / max(dot(e, e), 1.0e-12f), 0.0f, 1.0f);
+                    const Float2 b = a - e * t;
+                    const Float d2 = dot(b, b);
+                    const Float s_cur = select(v_cur.z, 1.0f, vi == 0u);
+                    $if(d2 < d2_min) {
+                        d2_min = d2;
+                        best_s = lerp(v_prev.z, s_cur, t);
+                        best_pool = lerp(v_prev.w, v_cur.w, t);
+                    };
+                };
+                const Float ax_w = r_wind - v_prev.x;
+                const Bool c1 = q.y >= v_prev.y;
+                const Bool c2 = q.y < v_cur.y;
+                const Bool c3 = (e.x * a.y) > (e.y * ax_w);
+                $if((c1 & c2 & c3) | ((!c1) & (!c2) & (!c3))) {
+                    sgn = -sgn;
+                };
+                v_prev = v_cur;
+            };
+            Float d = sgn * sqrt(d2_min);
+            const Float total_arc = max(hdr1.p0.w, 1.0e-4f);
+            const Float s_m = best_s * total_arc;
+
+            // Optional pottery-wheel horizontal throwing ridges
+            const Float th_amp = hdr1.p1.y;
+            $if((th_amp > 1.0e-7f) & (hdr1.p1.w > hdr1.p1.z)) {
+                const Float m_th = smoothstep(hdr1.p1.z, hdr1.p1.z + 0.025f, best_s) *
+                                   (1.0f - smoothstep(hdr1.p1.w - 0.025f, hdr1.p1.w, best_s));
+                $if(m_th > 1.0e-6f) {
+                    const Float th_sp = max(hdr1.p1.x, 1.0e-4f);
+                    const Float ph = (kTwoPi / th_sp) * (s_m + 0.00045f * theta) +
+                                     0.35f * sin(s_m * 42.0f + theta * 2.0f);
+                    d -= th_amp * m_th * (0.72f * sin(ph) + 0.28f * sin(ph * 1.93f + 1.1f));
+                };
+            };
+
+            // Optional lower-belly knife-trimming rings & subtle chatter facets
+            const Float tr_amp = hdr1.p2.y;
+            $if((tr_amp > 1.0e-7f) & (hdr1.p2.w > hdr1.p2.z)) {
+                const Float m_tr = smoothstep(hdr1.p2.z, hdr1.p2.z + 0.018f, best_s) *
+                                   (1.0f - smoothstep(hdr1.p2.w - 0.018f, hdr1.p2.w, best_s));
+                $if(m_tr > 1.0e-6f) {
+                    const Float tr_sp = max(hdr1.p2.x, 1.0e-4f);
+                    const Float ring_w = sin((kTwoPi / tr_sp) * s_m);
+                    const Float chat_f = hdr2.p0.x;
+                    const Float chat_a = hdr2.p0.y;
+                    const Float chatter = select(
+                        0.0f, chat_a * sin(chat_f * theta + s_m * 160.0f),
+                        (chat_f > 0.5f) & (chat_a > 1.0e-6f));
+                    d -= tr_amp * m_tr * (0.65f * ring_w + chatter);
+                };
+            };
+
+            const Float inv_lip = clamp(hdr0.p2.w, 0.05f, 1.0f);
+            return make_float4(d * inv_lip, u_theta, clamp(best_s, 0.0f, 1.0f), max(best_pool, 0.0f));
+        }};
+        fn.set_name("phasetree_eval_revolve_profile");
+        return fn;
+    });
+    return rev_fn(p_work, op_buf, hdr_idx);
+}
+
 struct PhaseTreeEval {
     Phase8 phases;
     Float sculpt_depth;
@@ -975,6 +1085,9 @@ struct PhaseTreeEval {
     UInt groove_first_op;
     UInt groove_op_count;
     UInt groove_total_knots;
+    Float2 surface_uv;
+    Bool has_surface_uv;
+    Float profile_pool_depth;
 };
 
 [[nodiscard]] Float eval_brim_slice_min_phase(
@@ -1045,6 +1158,15 @@ struct PhaseTreeEval {
                 $elif(code == static_cast<std::uint32_t>(Op::clay_round)) {
                     cur.lo -= op.p0.w;
                     cur.hi -= op.p0.w;
+                }
+                $elif(code == static_cast<std::uint32_t>(Op::sculpt_revolve_profile)) {
+                    $if((op.meta.w & (1u << 31u)) != 0u) {
+                        const UInt ph = op.meta.z & 7u;
+                        const Float4 rv = eval_revolve_profile_sdf(q_xf, buf, off + j);
+                        cur = pt8_over_single(cur, rv.x * xf_sc, ph);
+                        j += op.meta.y + 1u;
+                        $continue;
+                    };
                 }
                 $elif(code < static_cast<std::uint32_t>(Op::asym_warp)) {
                     Float3 q = q_xf;
@@ -1121,7 +1243,7 @@ struct PhaseTreeEval {
     const auto eval_callable = core::device::record_once([]() noexcept {
         Callable fn{[](Float3 p, BufferVar<PhaseTreeOpGpu> op_buf,
                        UInt offset, UInt count, Float4 &out_lo, Float4 &out_hi,
-                       Float2 &out_sculpt, UInt4 &out_meta) noexcept {
+                       Float2 &out_sculpt, UInt4 &out_meta, Float4 &out_uv_pool) noexcept {
             using Op = scene::PhaseTreeOpCode;
             using Comb = scene::PhaseTreeCombineOp;
 
@@ -1158,6 +1280,7 @@ struct PhaseTreeEval {
             Bool fracture_active = false;
             UInt fracture_hdr_op = 0u;
             UInt fracture_bisque_phase = 3u;
+            Float4 rev_uv_pool = make_float4(0.0f, 0.0f, 0.0f, 0.0f); // (u_theta, s_arc, pool_m, has_uv)
 
             UInt i = 0u;
             $while(i < count) {
@@ -1316,6 +1439,16 @@ struct PhaseTreeEval {
                         const Float d_sub = pt8_min_phase(cur);
                         const Float d_paint = eval_paint_patch_sdf(p_work, d_sub, op_buf, offset + i);
                         cur = pt8_over_single(cur, d_paint, paint_ph);
+                        i += op.meta.y + 1u;
+                        $continue;
+                    };
+                }
+                $elif(code == static_cast<std::uint32_t>(Op::sculpt_revolve_profile)) {
+                    $if((op.meta.w & (1u << 31u)) != 0u) {
+                        const UInt rev_ph = op.meta.z & 7u;
+                        const Float4 rv = eval_revolve_profile_sdf(q_xf, op_buf, offset + i);
+                        cur = pt8_over_single(cur, rv.x * xf_sc, rev_ph);
+                        rev_uv_pool = make_float4(rv.y, rv.z, rv.w, 1.0f);
                         i += op.meta.y + 1u;
                         $continue;
                     };
@@ -1580,6 +1713,7 @@ struct PhaseTreeEval {
             out_hi = cur.hi;
             out_sculpt = make_float2(sculpt_depth, glaze_thickness);
             out_meta = make_uint4(glaze_phase, groove_first_op, groove_op_count, groove_total_knots);
+            out_uv_pool = rev_uv_pool;
         }};
         fn.set_name("phasetree_eval_ops");
         return fn;
@@ -1589,7 +1723,8 @@ struct PhaseTreeEval {
     Float4 hi;
     Float2 sculpt;
     UInt4 meta;
-    eval_callable(local_p, ops, op_offset, op_count, lo, hi, sculpt, meta);
+    Float4 uv_pool;
+    eval_callable(local_p, ops, op_offset, op_count, lo, hi, sculpt, meta, uv_pool);
     return {
         .phases = {.lo = lo, .hi = hi},
         .sculpt_depth = sculpt.x,
@@ -1597,7 +1732,10 @@ struct PhaseTreeEval {
         .glaze_phase = meta.x,
         .groove_first_op = meta.y,
         .groove_op_count = meta.z,
-        .groove_total_knots = meta.w};
+        .groove_total_knots = meta.w,
+        .surface_uv = uv_pool.xy(),
+        .has_surface_uv = uv_pool.w > 0.5f,
+        .profile_pool_depth = uv_pool.z};
 }
 
 [[nodiscard]] Phase8 eval_phasetree_ops(
@@ -1892,6 +2030,9 @@ PhaseTreeSurfaceSample evaluate_phasetree_surface(
         };
     };
 
+    // Combine pre-sampled groove ring depth (Exp 03B) with RevolveProfile intrinsic pooling depth (Spike 3)
+    const Float final_groove_depth = max(groove_depth, hit_eval.profile_pool_depth);
+
     return {
         .object_position = p_hit,
         .object_normal = safe_n,
@@ -1901,7 +2042,9 @@ PhaseTreeSurfaceSample evaluate_phasetree_surface(
         .phase_proximity = proximity,
         .sculpt_depth = hit_eval.sculpt_depth,
         .glaze_thickness = active_glaze_t,
-        .groove_depth = groove_depth};
+        .groove_depth = final_groove_depth,
+        .surface_uv = hit_eval.surface_uv,
+        .has_surface_uv = hit_eval.has_surface_uv};
 }
 
 } // namespace psycles::render::detail

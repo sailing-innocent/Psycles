@@ -88,6 +88,7 @@ struct CeramicMaterialParams {
     //   weather_wear_map: R=grip_polish, G=grip_rub_through, B=crevice_deposit, A=glaze_mottle
     std::uint64_t weather_env_map_image_id{0u};
     std::uint64_t weather_wear_map_image_id{0u};
+    std::string weather_uv_mode{"meridian_disk"}; // "meridian_disk" | "revolve_parametric"
     float weather_map_r_max_m{0.60f};
     float weather_exposure_strength{0.0f};
     float weather_runoff_strength{0.0f};

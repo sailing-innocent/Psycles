@@ -169,13 +169,13 @@ struct SampledDataRgba {
 }
 
 [[nodiscard]] SampledDataRgba sample_craft_data_map(
-    ShaderGraph &g, OutputRef uv, std::uint64_t image_id, const char *label) {
+    ShaderGraph &g, OutputRef uv, std::uint64_t image_id, const char *label, const char *ext = "CLIP") {
     const auto img = g.add_node(node_type::image_texture, label);
     const auto sep = g.add_node(node_type::separate_color, "CraftMapSep");
     check(g.connect(uv, img, "Vector") &&
               g.set_property(img, "Image", SocketValue::unsigned_integer(image_id)) &&
               g.set_property(img, "Interpolation", SocketValue::string("Linear")) &&
-              g.set_property(img, "Extension", SocketValue::string("CLIP")) &&
+              g.set_property(img, "Extension", SocketValue::string(ext)) &&
               g.set_property(img, "Projection", SocketValue::string("FLAT")) &&
               g.set_property(img, "ProjectionBlend", SocketValue::floating(0.0f)) &&
               g.set_property(img, "ColorSpace", SocketValue::string("Non-Color")) &&
@@ -184,6 +184,24 @@ struct SampledDataRgba {
               g.connect({img, "Color"}, sep, "Color"),
           label);
     return {{sep, "R"}, {sep, "G"}, {sep, "B"}, {img, "Alpha"}};
+}
+
+[[nodiscard]] OutputRef build_revolve_parametric_uv_cm(ShaderGraph &g) {
+    const auto geom = g.add_node(node_type::geometry, "RevParamGeomCM");
+    const auto p2v = g.add_node(node_type::point_to_vector, "RevParamP2VCM");
+    const auto v2c = g.add_node(node_type::vector_to_color, "RevParamV2CCM");
+    const auto sep = g.add_node(node_type::separate_xyz, "RevParamSepCM");
+    check(g.connect({geom, "Parametric"}, p2v, "Point") &&
+              g.connect({p2v, "Vector"}, v2c, "Vector") &&
+              g.connect({v2c, "Color"}, sep, "Vector"),
+          "rev_param_sep_cm");
+    const auto v_clamped = make_map_range(g, {sep, "Y"}, 0.001f, 0.999f, 0.001f, 0.999f, true, "LINEAR");
+    const auto uv = g.add_node(node_type::combine_xyz, "RevParamUVCM");
+    check(g.connect({sep, "X"}, uv, "X") &&
+              g.connect(v_clamped, uv, "Y") &&
+              g.set_input(uv, "Z", SocketValue::floating(0.0f)),
+          "rev_param_uv_cm");
+    return {uv, "Vector"};
 }
 
 [[nodiscard]] OutputRef build_geom_normal_z(ShaderGraph &g) {
@@ -1064,19 +1082,23 @@ struct SampledDataRgba {
         (p.weather_exposure_strength > 1.0e-4f || p.weather_runoff_strength > 1.0e-4f ||
          p.weather_deposit_strength > 1.0e-4f || p.weather_grip_strength > 1.0e-4f);
     if (has_05_bisque) {
+        const bool is_rev_uv = (p.weather_uv_mode == "revolve_parametric");
         const auto sep_w = g.add_node(node_type::separate_xyz, "BisqueWeatherXYZ");
         check(g.connect({obj_attr, "Color"}, sep_w, "Vector"), "bisque_weather_xyz");
-        const auto w_uv = build_hat_meridian_disk_uv(
-            g, {sep_w, "X"}, {sep_w, "Y"}, {sep_w, "Z"}, p.weather_map_r_max_m);
+        const auto w_uv = is_rev_uv
+            ? build_revolve_parametric_uv_cm(g)
+            : build_hat_meridian_disk_uv(
+                  g, {sep_w, "X"}, {sep_w, "Y"}, {sep_w, "Z"}, p.weather_map_r_max_m);
+        const char *tex_ext = is_rev_uv ? "REPEAT" : "CLIP";
         const auto stain_n = make_noise(g, obj_p, 28.0f, 4.0f, 0.62f, 0.22f);
 
         std::optional<SampledDataRgba> env_s;
         std::optional<SampledDataRgba> wear_s;
         if (p.weather_env_map_image_id != 0u) {
-            env_s = sample_craft_data_map(g, w_uv, p.weather_env_map_image_id, "WeatherEnvBisque");
+            env_s = sample_craft_data_map(g, w_uv, p.weather_env_map_image_id, "WeatherEnvBisque", tex_ext);
         }
         if (p.weather_wear_map_image_id != 0u) {
-            wear_s = sample_craft_data_map(g, w_uv, p.weather_wear_map_image_id, "WeatherWearBisque");
+            wear_s = sample_craft_data_map(g, w_uv, p.weather_wear_map_image_id, "WeatherWearBisque", tex_ext);
         }
 
         // Two-time-layer gate: old_clay_gate = 1 on old exposed clay, -> 0.08 on fresh recent chips!
@@ -1535,16 +1557,20 @@ struct SampledDataRgba {
         const auto u_w_runoff = decode_uniform_range(g, t7.a, 0.0f, 2.0f);
         const auto u_w_dep = decode_uniform_range(g, t8.r, 0.0f, 2.0f);
         const auto u_half_inv_rm = decode_uniform_range(g, t8.a, 0.0f, 8.0f);
-        const auto w_uv = build_hat_meridian_disk_uv_dyn_cm(g, *sep_x, *sep_y, *sep_z, u_half_inv_rm);
+        const bool is_rev_uv = (p.weather_uv_mode == "revolve_parametric");
+        const auto w_uv = is_rev_uv
+            ? build_revolve_parametric_uv_cm(g)
+            : build_hat_meridian_disk_uv_dyn_cm(g, *sep_x, *sep_y, *sep_z, u_half_inv_rm);
+        const char *tex_ext = is_rev_uv ? "REPEAT" : "CLIP";
         const auto stain_n = make_noise(g, obj_p, 28.0f, 4.0f, 0.62f, 0.22f);
 
         std::optional<SampledDataRgba> env_s;
         std::optional<SampledDataRgba> wear_s;
         if (p.weather_env_map_image_id != 0u) {
-            env_s = sample_craft_data_map(g, w_uv, p.weather_env_map_image_id, "WeatherEnvBisqueU");
+            env_s = sample_craft_data_map(g, w_uv, p.weather_env_map_image_id, "WeatherEnvBisqueU", tex_ext);
         }
         if (p.weather_wear_map_image_id != 0u) {
-            wear_s = sample_craft_data_map(g, w_uv, p.weather_wear_map_image_id, "WeatherWearBisqueU");
+            wear_s = sample_craft_data_map(g, w_uv, p.weather_wear_map_image_id, "WeatherWearBisqueU", tex_ext);
         }
 
         OutputRef old_gate = env_s
@@ -1957,11 +1983,15 @@ ShaderGraph build_weathering_debug_graph(
     check(g.set_property(obj_attr, "Attribute", SocketValue::string("hf:object_p")), "wdbg_obj_p");
     const auto sep_p = g.add_node(node_type::separate_xyz, "WDbgXYZ");
     check(g.connect({obj_attr, "Color"}, sep_p, "Vector"), "wdbg_sep_xyz");
-    const auto w_uv = build_hat_meridian_disk_uv(
-        g, {sep_p, "X"}, {sep_p, "Y"}, {sep_p, "Z"}, p.weather_map_r_max_m);
+    const bool is_rev_uv = (p.weather_uv_mode == "revolve_parametric");
+    const auto w_uv = is_rev_uv
+        ? build_revolve_parametric_uv_cm(g)
+        : build_hat_meridian_disk_uv(
+              g, {sep_p, "X"}, {sep_p, "Y"}, {sep_p, "Z"}, p.weather_map_r_max_m);
+    const char *tex_ext = is_rev_uv ? "REPEAT" : "CLIP";
 
     if (debug_mode == "fields_env" && p.weather_env_map_image_id != 0u) {
-        const auto s = sample_craft_data_map(g, w_uv, p.weather_env_map_image_id, "WDbgEnv");
+        const auto s = sample_craft_data_map(g, w_uv, p.weather_env_map_image_id, "WDbgEnv", tex_ext);
         const auto comb = g.add_node(node_type::combine_color, "WDbgEnvComb");
         check(g.connect(s.r, comb, "R") && g.connect(s.g, comb, "G") && g.connect(s.b, comb, "B") &&
                   g.connect({comb, "Color"}, em, "Color") &&
@@ -1971,7 +2001,7 @@ ShaderGraph build_weathering_debug_graph(
         return g;
     }
     if (debug_mode == "fields_wear" && p.weather_wear_map_image_id != 0u) {
-        const auto s = sample_craft_data_map(g, w_uv, p.weather_wear_map_image_id, "WDbgWear");
+        const auto s = sample_craft_data_map(g, w_uv, p.weather_wear_map_image_id, "WDbgWear", tex_ext);
         const auto comb = g.add_node(node_type::combine_color, "WDbgWearComb");
         check(g.connect(s.r, comb, "R") && g.connect(s.g, comb, "G") && g.connect(s.b, comb, "B") &&
                   g.connect({comb, "Color"}, em, "Color") &&

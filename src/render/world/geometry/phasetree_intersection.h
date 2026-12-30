@@ -23,6 +23,8 @@ struct PhaseTreeSurfaceSample {
     luisa::compute::Float sculpt_depth{0.0f};
     luisa::compute::Float glaze_thickness{0.0f};
     luisa::compute::Float groove_depth{0.0f};
+    luisa::compute::Float2 surface_uv{luisa::make_float2(0.0f)};
+    luisa::compute::Bool has_surface_uv{false};
 };
 
 // Exact 1-Lipschitz 8-phase intersection in object-local coordinates.
