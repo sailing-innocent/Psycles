@@ -1500,9 +1500,9 @@ void test_case11_revolve_profile_thin_bowl(render::Engine &engine) {
 
     // 25-deg oblique view showing BOTH exterior wall, foot ring, everted lip, AND interior well!
     const Mat4f hero_cam = make_look_at({0.0f, -0.36f, 0.21f}, {0.0f, 0.0f, 0.042f}, {0.0f, 0.0f, 1.0f});
-    const auto sink_std = run_probe(make_bowl_pt(0.62f, 384u, 8u), hero_cam, false);
+    const auto sink_std = run_probe(make_bowl_pt(0.42f, 512u, 8u), hero_cam, false);
     const auto sink_ora = run_probe(make_bowl_pt(0.10f, 2048u, 12u), hero_cam, false);
-    const auto sink_uv = run_probe(make_bowl_pt(0.62f, 384u, 8u), hero_cam, true);
+    const auto sink_uv = run_probe(make_bowl_pt(0.42f, 512u, 8u), hero_cam, true);
 
     const auto *ds = sink_std.find(PassKind::depth);
     const auto *d_o = sink_ora.find(PassKind::depth);

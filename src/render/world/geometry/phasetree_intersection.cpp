@@ -1068,8 +1068,7 @@ struct Top2Phases {
                 };
             };
 
-            const Float inv_lip = clamp(hdr0.p2.w, 0.05f, 1.0f);
-            return make_float4(d * inv_lip, u_theta, clamp(best_s, 0.0f, 1.0f), max(best_pool, 0.0f));
+            return make_float4(d, u_theta, clamp(best_s, 0.0f, 1.0f), max(best_pool, 0.0f));
         }};
         fn.set_name("phasetree_eval_revolve_profile");
         return fn;
@@ -1462,8 +1461,8 @@ struct PhaseTreeEval {
                     const Float q = min(rho / rad, 1.0f);
                     const Float s = 1.0f - q * q;
                     const Float k_rad = s * s * s;
-                    const Float h_flat = max(op.p2.x, 0.008f);
-                    const Float h_fall = max(op.p2.y, 0.004f);
+                    const Float h_flat = max(op.p2.x, 0.001f);
+                    const Float h_fall = max(op.p2.y, 0.001f);
                     const Float wn_t = clamp((abs(w) - h_flat) / h_fall, 0.0f, 1.0f);
                     const Float w_n = 1.0f - wn_t * wn_t * (3.0f - 2.0f * wn_t);
                     const Float press_d = max(op.p1.w, 0.0f) * k_rad * w_n;
@@ -1472,7 +1471,7 @@ struct PhaseTreeEval {
                     sculpt_depth += press_d;
                 }
                 $elif(code == static_cast<std::uint32_t>(Op::pt_layered)) {
-                    const Float base_t = max(op.p0.w, 0.003f);
+                    const Float base_t = max(op.p0.w, 0.0003f);
                     const Float pool_ratio = max(op.p1.x, 0.0f);
                     const Float pool_cap = op.p1.y;
                     Float pool_add = sculpt_depth * pool_ratio;
@@ -1485,7 +1484,7 @@ struct PhaseTreeEval {
                     cur = pt8_layered(cur, local_t, glaze_phase);
                 }
                 $elif(code == static_cast<std::uint32_t>(Op::pt_smooth_layered)) {
-                    const Float base_t = max(op.p0.w, 0.003f);
+                    const Float base_t = max(op.p0.w, 0.0003f);
                     const Float pool_ratio = max(op.p1.x, 0.0f);
                     const Float pool_cap = op.p1.y;
                     Float pool_add = sculpt_depth * pool_ratio;
