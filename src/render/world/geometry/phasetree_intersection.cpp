@@ -1196,6 +1196,158 @@ struct Top2Phases {
     return loft_fn(p_work, op_buf, hdr_idx);
 }
 
+// Spike 5: Continuous C1/C2 Analytic Shading Normal for Piecewise SCULPT_LOFT (evaluated ONCE at hit!).
+// Eliminates piecewise-linear meridian specular banding on mirror-glossy ceramic glazes with ZERO
+// extra raymarch steps, ZERO root-finding, and exact horizontal-tangent crown pole continuity.
+[[nodiscard]] Float3 eval_loft_smooth_normal(
+    Expr<luisa::float3> p_work,
+    const Buffer<PhaseTreeOpGpu> &op_buf,
+    Expr<luisa::uint> hdr_idx) noexcept {
+    const auto smooth_fn = core::device::record_once([]() noexcept {
+        Callable fn{[](Float3 pw, BufferVar<PhaseTreeOpGpu> buf, UInt h_idx) noexcept -> Float3 {
+            const Var<PhaseTreeOpGpu> hdr0 = buf.read(h_idx);
+            const Var<PhaseTreeOpGpu> hdr1 = buf.read(h_idx + 1u);
+            const UInt n_st = (hdr0.meta.z >> 8u) & 0xFFu;
+            const Float3 lp = pw - hdr0.p0.xyz();
+            const Float y_min = hdr0.p1.x;
+            const Float y_max = max(hdr0.p1.y, y_min + 1.0e-4f);
+            const Float inv_ys = 1.0f / (y_max - y_min);
+            const Float axis_r = max(hdr0.p1.z, 1.0e-4f);
+
+            const Float v_sp = clamp((lp.y - y_min) * inv_ys, 0.0f, 1.0f);
+            const Float om = 1.0f - v_sp;
+            const Float b0 = om * om * om;
+            const Float b1 = 3.0f * om * om * v_sp;
+            const Float b2 = 3.0f * om * v_sp * v_sp;
+            const Float b3 = v_sp * v_sp * v_sp;
+            const Float cx = b0 * hdr1.p0.x + b1 * hdr1.p0.y + b2 * hdr1.p0.z + b3 * hdr1.p0.w;
+            const Float cz = b0 * hdr1.p1.x + b1 * hdr1.p1.y + b2 * hdr1.p1.z + b3 * hdr1.p1.w;
+
+            // Analytic cubic Bezier spine derivative d(cx, cz)/dy
+            const Float db0 = 3.0f * om * om;
+            const Float db1 = 6.0f * om * v_sp;
+            const Float db2 = 3.0f * v_sp * v_sp;
+            const Float dcx_dy = (db0 * (hdr1.p0.y - hdr1.p0.x) + db1 * (hdr1.p0.z - hdr1.p0.y) + db2 * (hdr1.p0.w - hdr1.p0.z)) * inv_ys;
+            const Float dcz_dy = (db0 * (hdr1.p1.y - hdr1.p1.x) + db1 * (hdr1.p1.z - hdr1.p1.y) + db2 * (hdr1.p1.w - hdr1.p1.z)) * inv_ys;
+
+            const Float dx = lp.x - cx;
+            const Float dz = lp.z - cz;
+            const Float r = sqrt(dx * dx + dz * dz);
+            const Bool has_r = r > 1.0e-6f;
+            const Float inv_r = select(0.0f, 1.0f / max(r, 1.0e-6f), has_r);
+            const Float c1 = select(1.0f, dz * inv_r, has_r);
+            const Float s1 = select(0.0f, dx * inv_r, has_r);
+            const Float c2 = 2.0f * c1 * c1 - 1.0f;
+            const Float s2 = 2.0f * s1 * c1;
+            const Float c3 = c2 * c1 - s2 * s1;
+            const Float s3 = s2 * c1 + c2 * s1;
+            const Float c4 = 2.0f * c2 * c2 - 1.0f;
+            const Float s4 = 2.0f * s2 * c2;
+            const Float axis_fade = smoothstep(0.0f, axis_r, r);
+
+            const UInt st_base = h_idx + 2u;
+            const auto eval_st_r_dr = [&](UInt idx) noexcept -> Float3 {
+                const Var<PhaseTreeOpGpu> st = buf.read(st_base + idx);
+                const Float h =
+                    st.p0.z * c1 + st.p0.w * s1 +
+                    st.p1.x * c2 + st.p1.y * s2 +
+                    st.p1.z * c3 + st.p1.w * s3 +
+                    st.p2.x * c4 + st.p2.y * s4;
+                const Float dh =
+                    -st.p0.z * s1 + st.p0.w * c1 +
+                    2.0f * (-st.p1.x * s2 + st.p1.y * c2) +
+                    3.0f * (-st.p1.z * s3 + st.p1.w * c3) +
+                    4.0f * (-st.p2.x * s4 + st.p2.y * c4);
+                return make_float3(max(st.p0.y + h * axis_fade, 0.0f), st.p0.x, dh * axis_fade);
+            };
+
+            // Locate closest meridian segment (best_i - 1 -> best_i) and parameter best_t
+            Float d2_min = 1.0e12f;
+            UInt best_i = 1u;
+            Float best_t = 0.0f;
+            Float3 prev_v = eval_st_r_dr(0u);
+            $for(si, 1u, n_st) {
+                const Float3 cur_v = eval_st_r_dr(si);
+                const Float ex = cur_v.x - prev_v.x;
+                const Float ey = cur_v.y - prev_v.y;
+                const Float ax = r - prev_v.x;
+                const Float ay = lp.y - prev_v.y;
+                const Bool is_axis = (prev_v.x <= 1.0e-5f) & (cur_v.x <= 1.0e-5f);
+                $if(!is_axis) {
+                    const Float t = clamp((ax * ex + ay * ey) / max(ex * ex + ey * ey, 1.0e-12f), 0.0f, 1.0f);
+                    const Float bx = ax - ex * t;
+                    const Float by = ay - ey * t;
+                    const Float d2 = bx * bx + by * by;
+                    $if(d2 < d2_min) {
+                        d2_min = d2;
+                        best_i = si;
+                        best_t = t;
+                    };
+                };
+                prev_v = cur_v;
+            };
+
+            // 4-station local neighborhood for C1/C2 cubic Hermite meridian derivative!
+            const UInt i1 = best_i - 1u;
+            const UInt i2 = best_i;
+            const UInt i0 = select(0u, i1 - 1u, i1 > 0u);
+            const UInt i3 = min(i2 + 1u, n_st - 1u);
+            const Float3 p0 = eval_st_r_dr(i0);
+            const Float3 p1 = eval_st_r_dr(i1);
+            const Float3 p2 = eval_st_r_dr(i2);
+            const Float3 p3 = eval_st_r_dr(i3);
+
+            const Float ds_prev = max(length(p1.xy() - p0.xy()), 1.0e-5f);
+            const Float ds_cur = max(length(p2.xy() - p1.xy()), 1.0e-5f);
+            const Float ds_next = max(length(p3.xy() - p2.xy()), 1.0e-5f);
+
+            // Bessel chord-length weighted tangents at p1 and p2
+            Float2 m1 = (p2.xy() - p1.xy()) / ds_cur;
+            $if(i1 > 0u) {
+                const Float w_a = ds_cur / (ds_prev + ds_cur);
+                const Float w_b = ds_prev / (ds_prev + ds_cur);
+                m1 = w_a * ((p1.xy() - p0.xy()) / ds_prev) + w_b * ((p2.xy() - p1.xy()) / ds_cur);
+            };
+            Float2 m2 = (p2.xy() - p1.xy()) / ds_cur;
+            $if(i2 + 1u < n_st) {
+                const Float w_a = ds_next / (ds_cur + ds_next);
+                const Float w_b = ds_cur / (ds_cur + ds_next);
+                m2 = w_a * ((p2.xy() - p1.xy()) / ds_cur) + w_b * ((p3.xy() - p2.xy()) / ds_next);
+            }
+            $elif(p2.x <= 1.0e-5f) {
+                // Exact horizontal dome apex tangent at crown pole (zero nipple!)
+                m2 = make_float2(-1.0f, 0.0f);
+            };
+
+            // Derivative of cubic Hermite meridian curve at t = best_t
+            const Float t = best_t;
+            const Float t2 = t * t;
+            const Float dh00 = 6.0f * t2 - 6.0f * t;
+            const Float dh10 = 3.0f * t2 - 4.0f * t + 1.0f;
+            const Float dh01 = -6.0f * t2 + 6.0f * t;
+            const Float dh11 = 3.0f * t2 - 2.0f * t;
+            const Float2 dm = dh00 * p1.xy() + dh10 * (m1 * ds_cur) + dh01 * p2.xy() + dh11 * (m2 * ds_cur);
+            const Float dr_dt = dm.x;
+            const Float dy_dt = dm.y;
+
+            const Float r_interp = max(lerp(p1.x, p2.x, t), 0.0f);
+            const Float dR_dth = lerp(p1.z, p2.z, t);
+
+            // Exact 3D tangent vectors on parametric surface S(t, theta) = (cx(y)+R*sin, y, cz(y)+R*cos)
+            const Float3 T_m = make_float3(dr_dt * s1 + dcx_dy * dy_dt, dy_dt, dr_dt * c1 + dcz_dy * dy_dt);
+            const Float3 T_th = make_float3(dR_dth * s1 + r_interp * c1, 0.0f, dR_dth * c1 - r_interp * s1);
+            // Outward normal: cross(T_th, T_m) when going upward along outer meridian
+            const Float3 n_raw = cross(T_th, T_m);
+            const Float n_l2 = dot(n_raw, n_raw);
+            const Float3 pole_n = make_float3(0.0f, select(-1.0f, 1.0f, lp.y >= 0.5f * (y_min + y_max)), 0.0f);
+            return select(pole_n, n_raw / sqrt(max(n_l2, 1.0e-16f)), (n_l2 > 1.0e-14f) & (r_interp > 2.0e-4f));
+        }};
+        fn.set_name("phasetree_eval_loft_smooth_normal");
+        return fn;
+    });
+    return smooth_fn(p_work, op_buf, hdr_idx);
+}
+
 struct PhaseTreeEval {
     Phase8 phases;
     Float sculpt_depth;
@@ -1207,6 +1359,8 @@ struct PhaseTreeEval {
     Float2 surface_uv;
     Bool has_surface_uv;
     Float profile_pool_depth;
+    UInt smooth_loft_op;
+    Float smooth_loft_d;
 };
 
 [[nodiscard]] Float eval_brim_slice_min_phase(
@@ -1362,7 +1516,8 @@ struct PhaseTreeEval {
     const auto eval_callable = core::device::record_once([]() noexcept {
         Callable fn{[](Float3 p, BufferVar<PhaseTreeOpGpu> op_buf,
                        UInt offset, UInt count, Float4 &out_lo, Float4 &out_hi,
-                       Float2 &out_sculpt, UInt4 &out_meta, Float4 &out_uv_pool) noexcept {
+                       Float2 &out_sculpt, UInt4 &out_meta, Float4 &out_uv_pool,
+                       UInt &out_smooth_loft_op, Float &out_smooth_loft_d) noexcept {
             using Op = scene::PhaseTreeOpCode;
             using Comb = scene::PhaseTreeCombineOp;
 
@@ -1400,6 +1555,9 @@ struct PhaseTreeEval {
             UInt fracture_hdr_op = 0u;
             UInt fracture_bisque_phase = 3u;
             Float4 rev_uv_pool = make_float4(0.0f, 0.0f, 0.0f, 0.0f); // (u_theta, s_arc, pool_m, has_uv)
+            Float best_uv_d = 1.0e9f;
+            UInt best_smooth_loft_op = 0xFFFFFFFFu;
+            Float best_smooth_loft_d = 1.0e9f;
 
             UInt i = 0u;
             $while(i < count) {
@@ -1566,8 +1724,12 @@ struct PhaseTreeEval {
                     $if((op.meta.w & (1u << 31u)) != 0u) {
                         const UInt rev_ph = op.meta.z & 7u;
                         const Float4 rv = eval_revolve_profile_sdf(q_xf, op_buf, offset + i);
-                        cur = pt8_over_single(cur, rv.x * xf_sc, rev_ph);
-                        rev_uv_pool = make_float4(rv.y, rv.z, rv.w, 1.0f);
+                        const Float d_rv = rv.x * xf_sc;
+                        cur = pt8_over_single(cur, d_rv, rev_ph);
+                        $if(abs(d_rv) < best_uv_d) {
+                            best_uv_d = abs(d_rv);
+                            rev_uv_pool = make_float4(rv.y, rv.z, rv.w, 1.0f);
+                        };
                         i += op.meta.y + 1u;
                         $continue;
                     };
@@ -1576,8 +1738,16 @@ struct PhaseTreeEval {
                     $if((op.meta.w & (1u << 31u)) != 0u) {
                         const UInt loft_ph = op.meta.z & 7u;
                         const Float4 lv = eval_loft_sdf(q_xf, op_buf, offset + i);
-                        cur = pt8_over_single(cur, lv.x * xf_sc, loft_ph);
-                        rev_uv_pool = make_float4(lv.y, lv.z, lv.w, 1.0f);
+                        const Float d_lv = lv.x * xf_sc;
+                        cur = pt8_over_single(cur, d_lv, loft_ph);
+                        $if(abs(d_lv) < best_uv_d) {
+                            best_uv_d = abs(d_lv);
+                            rev_uv_pool = make_float4(lv.y, lv.z, lv.w, 1.0f);
+                        };
+                        $if(((op.meta.w & 1u) != 0u) & (abs(d_lv) < abs(best_smooth_loft_d))) {
+                            best_smooth_loft_op = i;
+                            best_smooth_loft_d = d_lv;
+                        };
                         i += op.meta.y + 1u;
                         $continue;
                     };
@@ -1843,6 +2013,8 @@ struct PhaseTreeEval {
             out_sculpt = make_float2(sculpt_depth, glaze_thickness);
             out_meta = make_uint4(glaze_phase, groove_first_op, groove_op_count, groove_total_knots);
             out_uv_pool = rev_uv_pool;
+            out_smooth_loft_op = best_smooth_loft_op;
+            out_smooth_loft_d = best_smooth_loft_d;
         }};
         fn.set_name("phasetree_eval_ops");
         return fn;
@@ -1853,7 +2025,9 @@ struct PhaseTreeEval {
     Float2 sculpt;
     UInt4 meta;
     Float4 uv_pool;
-    eval_callable(local_p, ops, op_offset, op_count, lo, hi, sculpt, meta, uv_pool);
+    UInt smooth_loft_op;
+    Float smooth_loft_d;
+    eval_callable(local_p, ops, op_offset, op_count, lo, hi, sculpt, meta, uv_pool, smooth_loft_op, smooth_loft_d);
     return {
         .phases = {.lo = lo, .hi = hi},
         .sculpt_depth = sculpt.x,
@@ -1864,7 +2038,9 @@ struct PhaseTreeEval {
         .groove_total_knots = meta.w,
         .surface_uv = uv_pool.xy(),
         .has_surface_uv = uv_pool.w > 0.5f,
-        .profile_pool_depth = uv_pool.z};
+        .profile_pool_depth = uv_pool.z,
+        .smooth_loft_op = smooth_loft_op,
+        .smooth_loft_d = smooth_loft_d};
 }
 
 [[nodiscard]] Phase8 eval_phasetree_ops(
@@ -2098,7 +2274,7 @@ PhaseTreeSurfaceSample evaluate_phasetree_surface(
         raw_n += kv * gv;
     };
     const Float n_len2 = dot(raw_n, raw_n);
-    const Float3 safe_n = select(-d_unit, raw_n / sqrt(max(n_len2, 1.0e-16f)), n_len2 > 1.0e-16f);
+    Float3 safe_n = select(-d_unit, raw_n / sqrt(max(n_len2, 1.0e-16f)), n_len2 > 1.0e-16f);
 
     // Distance to nearest neighboring phase boundary (drives glaze-chip kiln patina
     // and ceramic edge-pooling in Cycles SVM shader graphs!).
@@ -2107,6 +2283,24 @@ PhaseTreeSurfaceSample evaluate_phasetree_surface(
     const Float active_glaze_t = select(
         0.0f, hit_eval.glaze_thickness,
         (hit_eval.glaze_phase < kPtMaxPhases) & (mat_phase == hit_eval.glaze_phase));
+
+    // Spike 5: Continuous Analytic Smooth Shading Normal for Piecewise SCULPT_LOFT (hit-only, 0 march cost!).
+    // Blends seamlessly back to exact tetrahedral SDF normal on noses/ears/eye dimples where loft SDF differs.
+    $if(hit_eval.smooth_loft_op != 0xFFFFFFFFu) {
+        const Float d_loft_err = abs(hit_eval.smooth_loft_d - active_glaze_t);
+        $if(d_loft_err < 0.0014f) {
+            Float3 sm_n = eval_loft_smooth_normal(p_hit, ops, op_offset + hit_eval.smooth_loft_op);
+            $if(dot(sm_n, safe_n) < 0.0f) {
+                sm_n = -sm_n;
+            };
+            const Float agree = dot(sm_n, safe_n);
+            const Float w_sm = (1.0f - smoothstep(0.0003f, 0.0013f, d_loft_err)) *
+                               smoothstep(0.92f, 0.985f, agree);
+            const Float3 blended = lerp(safe_n, sm_n, w_sm);
+            const Float bl2 = dot(blended, blended);
+            safe_n = select(safe_n, blended / sqrt(max(bl2, 1.0e-12f)), bl2 > 1.0e-12f);
+        };
+    };
 
     // Experiment 03B: independent crown-brim root-groove concave depth field
     // evaluated from pre-sampled radial cross-section lip chords on the unglazed bisque.
