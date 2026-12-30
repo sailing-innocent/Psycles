@@ -100,6 +100,12 @@ struct AgedGlaze06Params {
     std::optional<Vec3f> rub_color;
     std::optional<Vec3f> deposit_color;
 
+    // Spike 4B: Optional parametric ceramic ink/brush pigment overlay (reads weather_env.A!)
+    float ink_strength{0.0f};
+    Vec3f ink_color{0.015f, 0.014f, 0.013f};
+    float ink_roughness{0.58f};
+    float ink_coat_scale{0.18f};
+
     // Legacy A0 reference inputs (used ONLY for exact A0 BSDF diagnostic readout without editing 05)
     float a0_brush_scale{38.0f};
     float a0_edge_patina_width{0.0075f};
