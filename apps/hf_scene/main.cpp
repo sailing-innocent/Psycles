@@ -1474,8 +1474,8 @@ struct LoadedHfScene {
             if (op_name == "SCULPT_LOFT" || op_name == "LOFT") {
                 yyjson_val *st_arr = req_arr(od, "stations", "SCULPT_LOFT");
                 const std::size_t n_st = yyjson_arr_size(st_arr);
-                if (n_st < 3u || n_st > 64u) {
-                    throw std::runtime_error{"SCULPT_LOFT station count must be in [3, 64]"};
+                if (n_st < 3u || n_st > 128u) {
+                    throw std::runtime_error{"SCULPT_LOFT station count must be in [3, 128]"};
                 }
                 const auto loft_ph = static_cast<std::uint32_t>(std::clamp(opt_int(od, "phase", 0), 0, 7));
                 used_phases[loft_ph] = true;
@@ -1486,11 +1486,12 @@ struct LoadedHfScene {
 
                 float cpos[3]{0.0f, 0.0f, 0.0f};
                 read_vec3_into(yyjson_obj_get(od, "pos"), cpos);
+                const bool smooth_n = opt_bool(od, "smooth_normal", false);
                 PhaseTreeOpDesc hdr0{};
                 hdr0.op_code = static_cast<std::uint32_t>(PhaseTreeOpCode::sculpt_loft);
                 hdr0.combine_op = static_cast<std::uint32_t>(total_data_ops);
                 hdr0.mat_id = loft_ph | (static_cast<std::uint32_t>(n_st) << 8u);
-                hdr0.aux = (1u << 31u);
+                hdr0.aux = (1u << 31u) | (smooth_n ? 1u : 0u);
                 hdr0.p0 = {cpos[0], cpos[1], cpos[2], opt_float(od, "total_arc_length_m", 0.25f)};
                 hdr0.p1 = {
                     opt_float(od, "y_min_m", 0.0f),
