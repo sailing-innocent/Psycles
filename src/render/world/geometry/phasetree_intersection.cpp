@@ -1045,9 +1045,10 @@ struct Top2Phases {
                                    (1.0f - smoothstep(hdr1.p1.w - 0.025f, hdr1.p1.w, best_s));
                 $if(m_th > 1.0e-6f) {
                     const Float th_sp = max(hdr1.p1.x, 1.0e-4f);
-                    const Float ph = (kTwoPi / th_sp) * (s_m + 0.00045f * theta) +
-                                     0.35f * sin(s_m * 42.0f + theta * 2.0f);
-                    d -= th_amp * m_th * (0.72f * sin(ph) + 0.28f * sin(ph * 1.93f + 1.1f));
+                    // Exact 2*pi-periodic helical spiral (integer theta coeff + 2*ph harmonic -> zero seam at +/-pi!)
+                    const Float ph = (kTwoPi / th_sp) * s_m + theta +
+                                     0.28f * sin(s_m * 36.0f + theta * 2.0f);
+                    d -= th_amp * m_th * (0.72f * sin(ph) + 0.28f * sin(2.0f * ph + 0.9f));
                 };
             };
 
