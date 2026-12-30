@@ -5,6 +5,7 @@
 #include <psycles/core/math.h>
 #include <psycles/io/image.h>
 #include <psycles/render/schedule/renderer.h>
+#include <psycles/render/world/phasetree_query.h>
 #include <psycles/scene/phasetree.h>
 #include <psycles/scene/scene.h>
 
@@ -58,6 +59,7 @@ struct CliOptions {
     std::vector<float> focus_sweep_m;                     // optional rack-focus distances (m)
     std::vector<fs::path> scalar_preview_scenes;          // Spike 2C: batch scalar-edit preview scenes in one warm Engine
     bool use_material_uniforms{true};                     // Spike 2C: runtime material uniform strips (default ON)
+    bool pt_eval_server{false};                           // Spike 6B: interactive GPU PhaseTree batch evaluator server
     std::optional<std::uint32_t> spp;
     std::optional<std::uint32_t> chunk_spp;
     std::optional<std::uint32_t> seed;
@@ -182,6 +184,7 @@ CliOptions parse_cli(int argc, char **argv) {
         else if (key == "--refine-steps") { o.refine_steps = parse_num<std::uint32_t>(arg()); }
         else if (key == "--skip-phase-pass") { o.skip_phase_pass = true; }
         else if (key == "--no-material-uniforms") { o.use_material_uniforms = false; }
+        else if (key == "--pt-eval-server") { o.pt_eval_server = true; }
         else if (key == "--scalar-preview-scenes") {
             const auto sv = arg();
             for (std::size_t pos = 0u; pos < sv.size();) {
@@ -1839,6 +1842,82 @@ int main(int argc, char **argv) try {
 
     fs::create_directories(o.out_dir);
     auto device = o.devices.create_device(argv[0]);
+
+    if (o.pt_eval_server) {
+        PhaseTreeGpuQueryEngine qeng{device, loaded.beauty_scene};
+        const auto &insts = qeng.instances();
+        std::cout << "READY " << insts.size() << "\n";
+        for (std::size_t idx = 0u; idx < insts.size(); ++idx) {
+            const auto &inf = insts[idx];
+            std::cout << "INST " << idx << " " << inf.name
+                      << " " << inf.bounds_min[0] << " " << inf.bounds_min[1] << " " << inf.bounds_min[2]
+                      << " " << inf.bounds_max[0] << " " << inf.bounds_max[1] << " " << inf.bounds_max[2] << "\n";
+        }
+        std::cout << "END_READY\n" << std::flush;
+
+        std::string line;
+        while (std::getline(std::cin, line)) {
+            if (line.empty()) { continue; }
+            std::istringstream iss(line);
+            std::string cmd;
+            iss >> cmd;
+            if (cmd == "QUIT") {
+                break;
+            }
+            if (cmd == "EVAL") {
+                std::uint32_t inst_idx = 0u, flags = 0u, iso_ph = 0u, ao_rays = 0u;
+                std::string in_path, out_path;
+                iss >> inst_idx >> flags >> iso_ph >> ao_rays >> in_path >> out_path;
+                std::ifstream fin(in_path, std::ios::binary | std::ios::ate);
+                if (!fin) { throw std::runtime_error{"EVAL cannot open input: " + in_path}; }
+                const auto fsz = static_cast<std::size_t>(fin.tellg());
+                fin.seekg(0);
+                const std::size_t n_pts = fsz / (3u * sizeof(float));
+                std::vector<std::array<float, 3u>> pts(n_pts);
+                if (n_pts > 0u) {
+                    fin.read(reinterpret_cast<char *>(pts.data()), static_cast<std::streamsize>(n_pts * 3u * sizeof(float)));
+                }
+                std::vector<std::array<float, 16u>> res;
+                qeng.evaluate_points(inst_idx, flags, iso_ph, ao_rays, pts, res);
+                std::ofstream fout(out_path, std::ios::binary);
+                if (!fout) { throw std::runtime_error{"EVAL cannot open output: " + out_path}; }
+                if (!res.empty()) {
+                    fout.write(reinterpret_cast<const char *>(res.data()), static_cast<std::streamsize>(res.size() * 16u * sizeof(float)));
+                }
+                fout.flush();
+                std::cout << "OK " << res.size() << "\n" << std::flush;
+            } else if (cmd == "VIS") {
+                float cx = 0.0f, cy = 0.0f, cz = 0.0f;
+                std::string in_path, out_path;
+                iss >> cx >> cy >> cz >> in_path >> out_path;
+                // Convert Y-up camera & target coordinates to Psycles Z-up world coordinates
+                const Vec3f cam_z = yup_to_zup({cx, cy, cz});
+                std::ifstream fin(in_path, std::ios::binary | std::ios::ate);
+                if (!fin) { throw std::runtime_error{"VIS cannot open input: " + in_path}; }
+                const auto fsz = static_cast<std::size_t>(fin.tellg());
+                fin.seekg(0);
+                const std::size_t n_pts = fsz / (3u * sizeof(float));
+                std::vector<std::array<float, 3u>> pts_y(n_pts), pts_z(n_pts);
+                if (n_pts > 0u) {
+                    fin.read(reinterpret_cast<char *>(pts_y.data()), static_cast<std::streamsize>(n_pts * 3u * sizeof(float)));
+                }
+                for (std::size_t i = 0u; i < n_pts; ++i) {
+                    const Vec3f pz = yup_to_zup({pts_y[i][0], pts_y[i][1], pts_y[i][2]});
+                    pts_z[i] = {pz.x, pz.y, pz.z};
+                }
+                std::vector<std::array<float, 4u>> vis;
+                qeng.trace_visibility({cam_z.x, cam_z.y, cam_z.z}, pts_z, vis);
+                std::ofstream fout(out_path, std::ios::binary);
+                if (!fout) { throw std::runtime_error{"VIS cannot open output: " + out_path}; }
+                if (!vis.empty()) {
+                    fout.write(reinterpret_cast<const char *>(vis.data()), static_cast<std::streamsize>(vis.size() * 4u * sizeof(float)));
+                }
+                fout.flush();
+                std::cout << "OK " << vis.size() << "\n" << std::flush;
+            }
+        }
+        return 0;
+    }
 
     EngineConfig cfg{};
     const std::uint32_t chunk_spp = std::max(1u, std::min(spp, o.chunk_spp.value_or(8u)));

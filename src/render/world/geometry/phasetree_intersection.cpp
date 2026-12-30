@@ -2370,4 +2370,132 @@ PhaseTreeSurfaceSample evaluate_phasetree_surface(
         .has_surface_uv = hit_eval.has_surface_uv};
 }
 
+PhaseTreePointSample evaluate_phasetree_point(
+    const Buffer<PhaseTreeHeaderGpu> &headers,
+    const Buffer<PhaseTreeOpGpu> &ops,
+    Expr<luisa::uint> header_index,
+    Expr<luisa::float3> local_p,
+    Expr<luisa::uint> mode_flags,
+    Expr<luisa::uint> isolate_phase) noexcept {
+    const Var<PhaseTreeHeaderGpu> header = headers->read(header_index);
+    const Float norm_eps = max(header.bounds_max_neps.w, 1.0e-5f);
+    const UInt op_offset = header.op_range_steps.x;
+    const UInt op_count = header.op_range_steps.y;
+
+    const PhaseTreeEval ev = eval_phasetree_ops_full(local_p, ops, op_offset, op_count);
+    const Bool iso_mode = (mode_flags & 2u) != 0u;
+    const Bool excl_mode = ((mode_flags & 8u) != 0u) & (!iso_mode);
+    const UInt iso_ph = isolate_phase & 7u;
+    Phase8 ph_eff = ev.phases;
+    $if(excl_mode) {
+        ph_eff = pt8_set(ph_eff, iso_ph, 1.0e6f);
+    };
+    const Top2Phases top = pt8_top2(ph_eff);
+    const Float d_iso = pt8_get(ev.phases, iso_ph);
+
+    const Float d_min = select(top.d0, d_iso, iso_mode);
+    const Float d_second = select(top.d1, top.d0, iso_mode);
+    const UInt win_ph = select(top.m0, iso_ph, iso_mode);
+    const UInt sec_ph = top.m1;
+    const Float active_glaze_t = select(
+        0.0f, ev.glaze_thickness,
+        (ev.glaze_phase < kPtMaxPhases) & (win_ph == ev.glaze_phase));
+
+    Float3 safe_n = make_float3(0.0f, 1.0f, 0.0f);
+    Float groove_depth = ev.profile_pool_depth;
+
+    $if((mode_flags & 1u) != 0u) {
+        const Bool union_grad = ((mode_flags & 4u) != 0u) & (!iso_mode);
+        Float3 raw_n = make_float3(0.0f);
+        $for(tap, 4u) {
+            const Float sx = select(-1.0f, 1.0f, (tap == 0u) | (tap == 3u));
+            const Float sy = select(-1.0f, 1.0f, (tap == 2u) | (tap == 3u));
+            const Float sz = select(-1.0f, 1.0f, (tap == 1u) | (tap == 3u));
+            const Float3 kv = make_float3(sx, sy, sz);
+            Phase8 tp = eval_phasetree_ops(local_p + kv * norm_eps, ops, op_offset, op_count);
+            $if(excl_mode) {
+                tp = pt8_set(tp, iso_ph, 1.0e6f);
+            };
+            const Float gv = select(pt8_get(tp, win_ph), pt8_top2(tp).d0, union_grad);
+            raw_n += kv * gv;
+        };
+        const Float n_len2 = dot(raw_n, raw_n);
+        safe_n = select(make_float3(0.0f, 1.0f, 0.0f), raw_n / sqrt(max(n_len2, 1.0e-16f)), n_len2 > 1.0e-16f);
+
+        $if((!iso_mode) & (ev.smooth_loft_op != 0xFFFFFFFFu)) {
+            const Float d_loft_err = abs(ev.smooth_loft_d - active_glaze_t);
+            $if(d_loft_err < 0.0014f) {
+                Float3 sm_n = eval_loft_smooth_normal(local_p, ops, op_offset + ev.smooth_loft_op);
+                $if(dot(sm_n, safe_n) < 0.0f) {
+                    sm_n = -sm_n;
+                };
+                const Float agree = dot(sm_n, safe_n);
+                const Float w_sm = (1.0f - smoothstep(0.0003f, 0.0013f, d_loft_err)) *
+                                   smoothstep(0.92f, 0.985f, agree);
+                const Float3 blended = lerp(safe_n, sm_n, w_sm);
+                const Float bl2 = dot(blended, blended);
+                safe_n = select(safe_n, blended / sqrt(max(bl2, 1.0e-12f)), bl2 > 1.0e-12f);
+            };
+        };
+
+        $if((ev.groove_op_count > 0u) & (ev.groove_total_knots >= 3u)) {
+            const Float3 p_b = local_p - active_glaze_t * safe_n;
+            const Float r_b = length(p_b.xz());
+            $if(r_b > 1.0e-5f) {
+                constexpr float kTwoPi = 6.28318530718f;
+                const Float theta_raw = atan2(p_b.x, p_b.z);
+                const Float theta_pos = select(theta_raw, theta_raw + kTwoPi, theta_raw < 0.0f);
+                const Float n_f = cast<float>(ev.groove_total_knots);
+                const Float u_k = (theta_pos / kTwoPi) * n_f;
+                const UInt k0 = min(cast<uint>(floor(u_k)), ev.groove_total_knots - 1u);
+                const UInt k1 = select(k0 + 1u, 0u, k0 + 1u >= ev.groove_total_knots);
+                const Float ft = clamp(u_k - floor(u_k), 0.0f, 1.0f);
+                const auto read_knot = [&](Expr<uint> idx) noexcept -> Float4 {
+                    const UInt op_idx = ev.groove_first_op + (idx / 3u);
+                    const UInt lane = idx - (idx / 3u) * 3u;
+                    const Var<PhaseTreeOpGpu> gop = ops->read(op_offset + op_idx);
+                    return select(select(gop.p0, gop.p1, lane == 1u), gop.p2, lane == 2u);
+                };
+                const Float4 kn0 = read_knot(k0);
+                const Float4 kn1 = read_knot(k1);
+                $if((kn0.x > 0.0f) & (kn1.x > 0.0f)) {
+                    const Float4 lip = lerp(kn0, kn1, ft);
+                    const Float2 p_in = make_float2(lip.x, lip.y);
+                    const Float2 p_out = make_float2(lip.z, lip.w);
+                    const Float2 v = p_out - p_in;
+                    const Float v2 = max(dot(v, v), 1.0e-8f);
+                    const Float vlen = sqrt(v2);
+                    const Float2 q_ry = make_float2(r_b, p_b.y);
+                    const Float t_c = dot(q_ry - p_in, v) / v2;
+                    const Float2 n_ch = make_float2(-v.y, v.x) / vlen;
+                    const Float d_perp = -dot(q_ry - p_in, n_ch);
+                    $if((t_c >= 0.0f) & (t_c <= 1.0f) & (d_perp > 0.0f) & (d_perp < 0.045f)) {
+                        const Float2 mid_ry = q_ry + n_ch * (0.5f * d_perp);
+                        const Float r_sc = mid_ry.x / r_b;
+                        const Float3 p_mid = make_float3(p_b.x * r_sc, mid_ry.y, p_b.z * r_sc);
+                        const Phase8 v_mid = eval_phasetree_ops(p_mid, ops, op_offset, op_count);
+                        const Var<PhaseTreeOpGpu> g0 = ops->read(op_offset + ev.groove_first_op);
+                        const UInt bisque_ph = g0.meta.z & 7u;
+                        const Float d_bisque_mid = pt8_get(v_mid, bisque_ph);
+                        $if(d_bisque_mid > 0.0f) {
+                            groove_depth = max(groove_depth, d_perp);
+                        };
+                    };
+                };
+            };
+        };
+    };
+
+    return {
+        .d_min = d_min,
+        .d_second = d_second,
+        .win_phase = win_ph,
+        .second_phase = sec_ph,
+        .normal = safe_n,
+        .surface_uv = ev.surface_uv,
+        .has_surface_uv = ev.has_surface_uv,
+        .groove_depth = groove_depth,
+        .glaze_thickness = active_glaze_t};
+}
+
 } // namespace psycles::render::detail

@@ -45,4 +45,29 @@ struct PhaseTreeSurfaceSample {
     const luisa::compute::Var<luisa::compute::Ray> &object_ray,
     luisa::compute::Expr<float> committed_distance) noexcept;
 
+struct PhaseTreePointSample {
+    luisa::compute::Float d_min{1.0e6f};
+    luisa::compute::Float d_second{1.0e6f};
+    luisa::compute::UInt win_phase{0u};
+    luisa::compute::UInt second_phase{0u};
+    luisa::compute::Float3 normal{luisa::make_float3(0.0f, 1.0f, 0.0f)};
+    luisa::compute::Float2 surface_uv{luisa::make_float2(0.0f)};
+    luisa::compute::Bool has_surface_uv{false};
+    luisa::compute::Float groove_depth{0.0f};
+    luisa::compute::Float glaze_thickness{0.0f};
+};
+
+// Evaluate exact 8-phase SDF, winning/runner-up phases, optional smooth/tetrahedral
+// outward normal, parametric UV, and optical groove pooling depth at an arbitrary
+// object-local 3D point. Used by the offline Adaptive Surface Mesh & field baker.
+// mode_flags: bit 0 = compute normal+groove, bit 1 = isolate single phase `isolate_phase`,
+//             bit 2 = compute gradient of union min_k ph[k] instead of winning phase alone.
+[[nodiscard]] PhaseTreePointSample evaluate_phasetree_point(
+    const luisa::compute::Buffer<PhaseTreeHeaderGpu> &headers,
+    const luisa::compute::Buffer<PhaseTreeOpGpu> &ops,
+    luisa::compute::Expr<luisa::uint> header_index,
+    luisa::compute::Expr<luisa::float3> local_p,
+    luisa::compute::Expr<luisa::uint> mode_flags,
+    luisa::compute::Expr<luisa::uint> isolate_phase) noexcept;
+
 } // namespace psycles::render::detail
