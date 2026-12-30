@@ -196,6 +196,7 @@ struct SampledHat07History {
     OutputRef runoff_rim;
     OutputRef grip_rub;
     OutputRef crevice_deposit;
+    OutputRef ink_paint;
 };
 
 [[nodiscard]] OutputRef make_abs_float_06(ShaderGraph &g, OutputRef a) {
@@ -337,10 +338,11 @@ void sample_hat_07_zones_once(
         .groove = grv_norm,
         .leeward = lee_raw};
     out_hist = {
-        .runoff_center = make_clamp01(g, env.grip),   // env.G = runoff_center
-        .runoff_rim = make_clamp01(g, env.groove),    // env.B = runoff_rim
-        .grip_rub = make_clamp01(g, wear.grip),       // wear.G = grip_rub_through
-        .crevice_deposit = make_clamp01(g, wear.groove)}; // wear.B = crevice_deposit
+        .runoff_center = make_clamp01(g, env.grip),        // env.G = runoff_center
+        .runoff_rim = make_clamp01(g, env.groove),         // env.B = runoff_rim
+        .grip_rub = make_clamp01(g, wear.grip),            // wear.G = grip_rub_through
+        .crevice_deposit = make_clamp01(g, wear.groove),   // wear.B = crevice_deposit
+        .ink_paint = make_clamp01(g, env.leeward)};        // env.A = ceramic ink brush mask
 }
 
 [[nodiscard]] OutputRef build_coupon_zone_uv(
@@ -1030,6 +1032,15 @@ struct AgedGlaze06Eval {
                 coat_weight = make_math_binary(
                     g, node_type::multiply_float, coat_weight, make_map_range(g, dep_m, 0.0f, 1.0f, 1.0f, 0.05f));
             }
+            if (p.ink_strength > 1.0e-4f) {
+                const auto ink_w = make_clamp01(
+                    g, make_math_scale(g, hat_hist->ink_paint, std::clamp(p.ink_strength, 0.0f, 1.0f)));
+                col = make_mix_color_const_b(g, ink_w, col, p.ink_color);
+                body_rough = make_mix_float_const_b(g, ink_w, body_rough, std::clamp(p.ink_roughness, 0.04f, 0.96f));
+                coat_weight = make_math_binary(
+                    g, node_type::multiply_float, coat_weight,
+                    make_map_range(g, ink_w, 0.0f, 1.0f, 1.0f, std::clamp(p.ink_coat_scale, 0.0f, 1.0f), true, "LINEAR"));
+            }
         }
     }
 
@@ -1236,7 +1247,8 @@ struct AgedGlaze06Eval {
             .runoff_center = make_clamp01(g, env.grip),
             .runoff_rim = make_clamp01(g, env.groove),
             .grip_rub = make_clamp01(g, wear.grip),
-            .crevice_deposit = make_clamp01(g, wear.groove)};
+            .crevice_deposit = make_clamp01(g, wear.groove),
+            .ink_paint = make_clamp01(g, env.leeward)};
     } else if (p.zone_map_image_id != 0u) {
         const auto t26 = sample_uniform_texel(g, uid, 26u);
         const auto u0 = decode_uniform_range(g, t26.r, -1.0f, 1.0f);
@@ -1763,6 +1775,16 @@ struct AgedGlaze06Eval {
                 g, make_math_binary(g, node_type::add_float, coat_rough, make_math_scale(g, dep_m, 0.38f)), 0.02f, 0.94f);
             coat_weight = make_math_binary(
                 g, node_type::multiply_float, coat_weight, make_map_range(g, dep_m, 0.0f, 1.0f, 1.0f, 0.05f));
+
+            const auto t32 = sample_uniform_texel(g, uid, 32u);
+            const auto t33 = sample_uniform_texel(g, uid, 33u);
+            const auto ink_w = make_clamp01(
+                g, make_math_binary(g, node_type::multiply_float, hat_hist->ink_paint, t32.a));
+            col = make_dyn_mix_color(g, ink_w, col, t32.color);
+            body_rough = make_mix_float(g, ink_w, body_rough, t33.r);
+            coat_weight = make_math_binary(
+                g, node_type::multiply_float, coat_weight,
+                make_dyn_lerp_float(g, ink_w, make_const_float(g, 1.0f), t33.g));
         }
     }
 
@@ -1973,6 +1995,11 @@ MaterialUniformStrip pack_aged_glaze_06_uniforms(
     s.set_rgb_a(29u, p.runoff_rim_color.value_or(Vec3f{0.105f, 0.065f, 0.026f}), 0.0f);
     s.set_rgb_a(30u, p.rub_color.value_or(Vec3f{0.50f, 0.36f, 0.17f}), 0.0f);
     s.set_rgb_a(31u, p.deposit_color.value_or(Vec3f{0.165f, 0.125f, 0.072f}), 0.0f);
+    s.set_rgb_a(32u, p.ink_color, pack_u01(std::clamp(p.ink_strength, 0.0f, 1.0f)));
+    s.set_texel(33u,
+        pack_u01(std::clamp(p.ink_roughness, 0.04f, 0.96f)),
+        pack_u01(std::clamp(p.ink_coat_scale, 0.0f, 1.0f)),
+        0.0f, 0.0f);
     return s;
 }
 

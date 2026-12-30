@@ -1031,6 +1031,10 @@ struct LoadedHfScene {
             if (yyjson_obj_get(g6, "deposit_color_linear")) {
                 a6.deposit_color = opt_vec3(g6, "deposit_color_linear", {0.165f, 0.125f, 0.072f});
             }
+            a6.ink_strength = opt_float(g6, "ink_strength", a6.ink_strength);
+            a6.ink_color = opt_vec3(g6, "ink_color_linear", a6.ink_color);
+            a6.ink_roughness = opt_float(g6, "ink_roughness", a6.ink_roughness);
+            a6.ink_coat_scale = opt_float(g6, "ink_coat_scale", a6.ink_coat_scale);
         }
         const MaterialId mid{next_id++};
         mat_params.emplace(p.name, p);
@@ -1439,7 +1443,11 @@ struct LoadedHfScene {
                     opt_float(od, "trim_chatter_amp", 0.0f),
                     opt_float(od, "r_max_bb", 0.25f),
                     opt_float(od, "y_min_bb", -0.05f)};
-                hdr2.p1 = {opt_float(od, "y_max_bb", 0.25f), 0.0f, 0.0f, 0.0f};
+                hdr2.p1 = {
+                    opt_float(od, "y_max_bb", 0.25f),
+                    opt_float(od, "axis_fade_radius_m", opt_float(od, "r_env_m", 0.025f)),
+                    opt_float(od, "relief_shell_m", 0.0025f),
+                    0.0f};
                 pt.ops.push_back(hdr2);
 
                 for (std::size_t c = 0u; c < n_poly_ops; ++c) {
@@ -1460,6 +1468,65 @@ struct LoadedHfScene {
                                      : 0.0f;
                     }
                     pt.ops.push_back(dop);
+                }
+                continue;
+            }
+            if (op_name == "SCULPT_LOFT" || op_name == "LOFT") {
+                yyjson_val *st_arr = req_arr(od, "stations", "SCULPT_LOFT");
+                const std::size_t n_st = yyjson_arr_size(st_arr);
+                if (n_st < 3u || n_st > 64u) {
+                    throw std::runtime_error{"SCULPT_LOFT station count must be in [3, 64]"};
+                }
+                const auto loft_ph = static_cast<std::uint32_t>(std::clamp(opt_int(od, "phase", 0), 0, 7));
+                used_phases[loft_ph] = true;
+                const std::size_t total_data_ops = 1u + n_st;
+                const float lip_b = std::max(opt_float(od, "lip_bound", 1.0f), 1.0f);
+                pt.step_relaxation = std::min(pt.step_relaxation, 0.85f / lip_b);
+                pt.max_steps = std::max(pt.max_steps, 512u);
+
+                float cpos[3]{0.0f, 0.0f, 0.0f};
+                read_vec3_into(yyjson_obj_get(od, "pos"), cpos);
+                PhaseTreeOpDesc hdr0{};
+                hdr0.op_code = static_cast<std::uint32_t>(PhaseTreeOpCode::sculpt_loft);
+                hdr0.combine_op = static_cast<std::uint32_t>(total_data_ops);
+                hdr0.mat_id = loft_ph | (static_cast<std::uint32_t>(n_st) << 8u);
+                hdr0.aux = (1u << 31u);
+                hdr0.p0 = {cpos[0], cpos[1], cpos[2], opt_float(od, "total_arc_length_m", 0.25f)};
+                hdr0.p1 = {
+                    opt_float(od, "y_min_m", 0.0f),
+                    opt_float(od, "y_max_m", 0.16f),
+                    opt_float(od, "axis_fade_radius_m", 0.015f),
+                    1.0f / lip_b};
+                hdr0.p2 = {opt_float(od, "r_max_m", 0.12f), 0.0f, 0.0f, 0.0f};
+                pt.ops.push_back(hdr0);
+
+                PhaseTreeOpDesc hdr1{};
+                hdr1.op_code = static_cast<std::uint32_t>(PhaseTreeOpCode::sculpt_loft);
+                yyjson_val *scx = yyjson_obj_get(od, "spine_cx");
+                yyjson_val *scz = yyjson_obj_get(od, "spine_cz");
+                for (std::size_t k = 0u; k < 4u; ++k) {
+                    hdr1.p0[k] = (scx && yyjson_is_arr(scx) && yyjson_arr_size(scx) > k)
+                                     ? static_cast<float>(yyjson_get_num(yyjson_arr_get(scx, k)))
+                                     : 0.0f;
+                    hdr1.p1[k] = (scz && yyjson_is_arr(scz) && yyjson_arr_size(scz) > k)
+                                     ? static_cast<float>(yyjson_get_num(yyjson_arr_get(scz, k)))
+                                     : 0.0f;
+                }
+                pt.ops.push_back(hdr1);
+
+                for (std::size_t si = 0u; si < n_st; ++si) {
+                    yyjson_val *sv = yyjson_arr_get(st_arr, si);
+                    if (!sv || !yyjson_is_arr(sv) || yyjson_arr_size(sv) < 12u) {
+                        throw std::runtime_error{"SCULPT_LOFT station must have 12 float entries"};
+                    }
+                    PhaseTreeOpDesc sop{};
+                    sop.op_code = static_cast<std::uint32_t>(PhaseTreeOpCode::sculpt_loft);
+                    for (std::size_t k = 0u; k < 4u; ++k) {
+                        sop.p0[k] = static_cast<float>(yyjson_get_num(yyjson_arr_get(sv, k)));
+                        sop.p1[k] = static_cast<float>(yyjson_get_num(yyjson_arr_get(sv, 4u + k)));
+                        sop.p2[k] = static_cast<float>(yyjson_get_num(yyjson_arr_get(sv, 8u + k)));
+                    }
+                    pt.ops.push_back(sop);
                 }
                 continue;
             }

@@ -997,8 +997,10 @@ struct Top2Phases {
             const Float y_lo = hdr0.p2.y;
             const Float y_hi = max(hdr0.p2.z, y_lo + 1.0e-4f);
             const Float env_y = smoothstep(y_lo, y_hi, lp.y);
+            const Float axis_fade_r = max(select(r_env, hdr2.p1.y, hdr2.p1.y > 1.0e-5f), 1.0e-4f);
+            const Float axis_fade = smoothstep(0.0f, axis_fade_r, r);
             const Float dy = (hdr0.p1.x * cos(2.0f * theta - hdr0.p1.y) +
-                              hdr0.p1.z * cos(3.0f * theta - hdr0.p1.w)) * env_y;
+                              hdr0.p1.z * cos(3.0f * theta - hdr0.p1.w)) * env_y * axis_fade;
             const Float y_eff = lp.y - dy;
 
             const UInt poly_base = h_idx + 3u;
@@ -1034,15 +1036,20 @@ struct Top2Phases {
                 };
                 v_prev = v_cur;
             };
-            Float d = sgn * sqrt(d2_min);
+            const Float d_poly = sgn * sqrt(d2_min);
+            Float d = d_poly;
             const Float total_arc = max(hdr1.p0.w, 1.0e-4f);
             const Float s_m = best_s * total_arc;
+            const Float relief_shell = max(select(0.0025f, hdr2.p1.z, hdr2.p1.z > 1.0e-5f), 5.0e-4f);
+            const Float surf_fade = 1.0f - smoothstep(0.0f, relief_shell, abs(d_poly));
+            const Float relief_env = axis_fade * surf_fade;
 
             // Optional pottery-wheel horizontal throwing ridges
             const Float th_amp = hdr1.p1.y;
-            $if((th_amp > 1.0e-7f) & (hdr1.p1.w > hdr1.p1.z)) {
+            $if((th_amp > 1.0e-7f) & (hdr1.p1.w > hdr1.p1.z) & (relief_env > 1.0e-6f)) {
                 const Float m_th = smoothstep(hdr1.p1.z, hdr1.p1.z + 0.025f, best_s) *
-                                   (1.0f - smoothstep(hdr1.p1.w - 0.025f, hdr1.p1.w, best_s));
+                                   (1.0f - smoothstep(hdr1.p1.w - 0.025f, hdr1.p1.w, best_s)) *
+                                   relief_env;
                 $if(m_th > 1.0e-6f) {
                     const Float th_sp = max(hdr1.p1.x, 1.0e-4f);
                     // Exact 2*pi-periodic helical spiral (integer theta coeff + 2*ph harmonic -> zero seam at +/-pi!)
@@ -1054,9 +1061,10 @@ struct Top2Phases {
 
             // Optional lower-belly knife-trimming rings & subtle chatter facets
             const Float tr_amp = hdr1.p2.y;
-            $if((tr_amp > 1.0e-7f) & (hdr1.p2.w > hdr1.p2.z)) {
+            $if((tr_amp > 1.0e-7f) & (hdr1.p2.w > hdr1.p2.z) & (relief_env > 1.0e-6f)) {
                 const Float m_tr = smoothstep(hdr1.p2.z, hdr1.p2.z + 0.018f, best_s) *
-                                   (1.0f - smoothstep(hdr1.p2.w - 0.018f, hdr1.p2.w, best_s));
+                                   (1.0f - smoothstep(hdr1.p2.w - 0.018f, hdr1.p2.w, best_s)) *
+                                   relief_env;
                 $if(m_tr > 1.0e-6f) {
                     const Float tr_sp = max(hdr1.p2.x, 1.0e-4f);
                     const Float ring_w = sin((kTwoPi / tr_sp) * s_m);
@@ -1075,6 +1083,117 @@ struct Top2Phases {
         return fn;
     });
     return rev_fn(p_work, op_buf, hdr_idx);
+}
+
+// Spike 4B: Generic closed multi-section 3D Loft primitive (`SCULPT_LOFT`) along a cubic Bezier
+// spine `(cx(v), y, cz(v))` with M <= 32 Fourier-polar cross-section stations (harmonics k=1..4)
+// and smooth axis_fade near r -> 0 (singularity-free Lipschitz contract everywhere!).
+// Returns `Float4(d_raw_m, u_theta, v_arc_norm, pool_depth_m)`.
+[[nodiscard]] Float4 eval_loft_sdf(
+    Expr<luisa::float3> p_work,
+    const BufferVar<PhaseTreeOpGpu> &op_buf,
+    Expr<luisa::uint> hdr_idx) noexcept {
+    const auto loft_fn = core::device::record_once([]() noexcept {
+        Callable fn{[](Float3 pw, BufferVar<PhaseTreeOpGpu> buf, UInt h_idx) noexcept -> Float4 {
+            constexpr float kTwoPi = 6.28318530718f;
+            const Var<PhaseTreeOpGpu> hdr0 = buf.read(h_idx);
+            const Var<PhaseTreeOpGpu> hdr1 = buf.read(h_idx + 1u);
+            const UInt n_st = (hdr0.meta.z >> 8u) & 0xFFu;
+            const Float3 lp = pw - hdr0.p0.xyz();
+            const Float y_min = hdr0.p1.x;
+            const Float y_max = max(hdr0.p1.y, y_min + 1.0e-4f);
+            const Float axis_r = max(hdr0.p1.z, 1.0e-4f);
+
+            const Float v_sp = clamp((lp.y - y_min) / (y_max - y_min), 0.0f, 1.0f);
+            const Float om = 1.0f - v_sp;
+            const Float b0 = om * om * om;
+            const Float b1 = 3.0f * om * om * v_sp;
+            const Float b2 = 3.0f * om * v_sp * v_sp;
+            const Float b3 = v_sp * v_sp * v_sp;
+            const Float cx = b0 * hdr1.p0.x + b1 * hdr1.p0.y + b2 * hdr1.p0.z + b3 * hdr1.p0.w;
+            const Float cz = b0 * hdr1.p1.x + b1 * hdr1.p1.y + b2 * hdr1.p1.z + b3 * hdr1.p1.w;
+
+            const Float dx = lp.x - cx;
+            const Float dz = lp.z - cz;
+            const Float r = sqrt(dx * dx + dz * dz);
+            const Bool has_r = r > 1.0e-7f;
+            const Float inv_r = select(0.0f, 1.0f / max(r, 1.0e-7f), has_r);
+            const Float c1 = select(1.0f, dz * inv_r, has_r);
+            const Float s1 = select(0.0f, dx * inv_r, has_r);
+            const Float theta = select(0.0f, atan2(dx, dz), has_r);
+            const Float u_theta = clamp(theta * (1.0f / kTwoPi) + 0.5f, 0.0f, 1.0f);
+
+            const Float c2 = 2.0f * c1 * c1 - 1.0f;
+            const Float s2 = 2.0f * s1 * c1;
+            const Float c3 = c2 * c1 - s2 * s1;
+            const Float s3 = s2 * c1 + c2 * s1;
+            const Float c4 = 2.0f * c2 * c2 - 1.0f;
+            const Float s4 = 2.0f * s2 * c2;
+            const Float axis_fade = smoothstep(0.0f, axis_r, r);
+
+            const UInt st_base = h_idx + 2u;
+            const auto eval_st_r = [&](const Var<PhaseTreeOpGpu> &st) noexcept -> Float {
+                const Float h =
+                    st.p0.z * c1 + st.p0.w * s1 +
+                    st.p1.x * c2 + st.p1.y * s2 +
+                    st.p1.z * c3 + st.p1.w * s3 +
+                    st.p2.x * c4 + st.p2.y * s4;
+                return max(st.p0.y + h * axis_fade, 0.0f);
+            };
+
+            const Float r_wind = max(r, 1.0e-6f);
+            Float d2_min = 1.0e12f;
+            Float best_v = 0.0f;
+            Float best_pool = 0.0f;
+            Float sgn = 1.0f;
+
+            const Var<PhaseTreeOpGpu> st_last = buf.read(st_base + n_st - 1u);
+            Float rp_prev = eval_st_r(st_last);
+            Float yp_prev = st_last.p0.x;
+            Float vp_prev = st_last.p2.z;
+            Float pp_prev = st_last.p2.w;
+
+            $for(si, n_st) {
+                const Var<PhaseTreeOpGpu> st_cur = buf.read(st_base + si);
+                const Float rp_cur = eval_st_r(st_cur);
+                const Float yp_cur = st_cur.p0.x;
+                const Float vp_cur = st_cur.p2.z;
+                const Float pp_cur = st_cur.p2.w;
+
+                const Float ex = rp_cur - rp_prev;
+                const Float ey = yp_cur - yp_prev;
+                const Float ax = r - rp_prev;
+                const Float ay = lp.y - yp_prev;
+                const Bool is_axis_edge = (rp_prev <= 1.0e-5f) & (rp_cur <= 1.0e-5f);
+                $if(!is_axis_edge) {
+                    const Float t = clamp((ax * ex + ay * ey) / max(ex * ex + ey * ey, 1.0e-12f), 0.0f, 1.0f);
+                    const Float bx = ax - ex * t;
+                    const Float by = ay - ey * t;
+                    const Float d2 = bx * bx + by * by;
+                    $if(d2 < d2_min) {
+                        d2_min = d2;
+                        best_v = lerp(vp_prev, vp_cur, t);
+                        best_pool = lerp(pp_prev, pp_cur, t);
+                    };
+                };
+                const Float ax_w = r_wind - rp_prev;
+                const Bool c_1 = lp.y >= yp_prev;
+                const Bool c_2 = lp.y < yp_cur;
+                const Bool c_3 = (ex * ay) > (ey * ax_w);
+                $if((c_1 & c_2 & c_3) | ((!c_1) & (!c_2) & (!c_3))) {
+                    sgn = -sgn;
+                };
+                rp_prev = rp_cur;
+                yp_prev = yp_cur;
+                vp_prev = vp_cur;
+                pp_prev = pp_cur;
+            };
+            return make_float4(sgn * sqrt(d2_min), u_theta, clamp(best_v, 0.0f, 1.0f), max(best_pool, 0.0f));
+        }};
+        fn.set_name("phasetree_eval_loft");
+        return fn;
+    });
+    return loft_fn(p_work, op_buf, hdr_idx);
 }
 
 struct PhaseTreeEval {
@@ -1449,6 +1568,16 @@ struct PhaseTreeEval {
                         const Float4 rv = eval_revolve_profile_sdf(q_xf, op_buf, offset + i);
                         cur = pt8_over_single(cur, rv.x * xf_sc, rev_ph);
                         rev_uv_pool = make_float4(rv.y, rv.z, rv.w, 1.0f);
+                        i += op.meta.y + 1u;
+                        $continue;
+                    };
+                }
+                $elif(code == static_cast<std::uint32_t>(Op::sculpt_loft)) {
+                    $if((op.meta.w & (1u << 31u)) != 0u) {
+                        const UInt loft_ph = op.meta.z & 7u;
+                        const Float4 lv = eval_loft_sdf(q_xf, op_buf, offset + i);
+                        cur = pt8_over_single(cur, lv.x * xf_sc, loft_ph);
+                        rev_uv_pool = make_float4(lv.y, lv.z, lv.w, 1.0f);
                         i += op.meta.y + 1u;
                         $continue;
                     };

@@ -1542,6 +1542,194 @@ void test_case11_revolve_profile_thin_bowl(render::Engine &engine) {
     require(max_err_mm < 0.12f, "case11 hit error vs dense oracle too large");
 }
 
+// Case 12: Spike 4B generic closed multi-section 3D SCULPT_LOFT asymmetric ceramic head
+// with curved 3D spine, Fourier harmonics (cheeks/jaw/brow asymmetry), smooth-union nose + ears,
+// eye-socket SCULPT_PRESS, thin glaze PT_LAYERED, continuous parametric (u_theta, v) UV,
+// and grazing ray oracle check.
+void test_case12_sculpt_loft_asymmetric_head(render::Engine &engine) {
+    constexpr std::uint32_t W = 64u, H = 64u;
+
+    struct LoftSt {
+        float y, r0, a1, b1, a2, b2, a3, b3, a4, b4, v, pool;
+    };
+    const std::vector<LoftSt> sts{
+        {0.000f, 0.000f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.00f, 0.000f},
+        {0.000f, 0.026f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.09f, 0.000f},
+        {0.022f, 0.025f, 0.001f, 0.000f, -0.001f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.18f, 0.006f},
+        {0.042f, 0.048f, 0.004f, 0.001f, -0.003f, 0.001f, 0.002f, 0.0005f, -0.0015f, 0.0f, 0.31f, 0.002f},
+        {0.068f, 0.064f, 0.003f, 0.0012f, -0.004f, 0.0008f, -0.0018f, 0.0006f, -0.0022f, 0.0f, 0.48f, 0.000f},
+        {0.098f, 0.063f, 0.002f, 0.0008f, -0.002f, 0.0f, 0.001f, 0.0f, -0.0010f, 0.0f, 0.64f, 0.000f},
+        {0.128f, 0.056f, -0.002f, 0.0004f, 0.002f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.80f, 0.000f},
+        {0.148f, 0.036f, -0.001f, 0.0f, 0.001f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.91f, 0.000f},
+        {0.158f, 0.000f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.00f, 0.000f},
+    };
+
+    auto make_head_pt = [&](float relax, std::uint32_t max_steps, std::uint32_t refine) {
+        PhaseTreeGeometryDesc pt{};
+        pt.name = "sculpt_loft_head";
+        pt.bounds_min = {-0.095f, -0.010f, -0.095f};
+        pt.bounds_max = {0.095f, 0.175f, 0.095f};
+        pt.surface_epsilon = 4.0e-5f;
+        pt.normal_epsilon = 2.0e-4f;
+        pt.step_relaxation = relax;
+        pt.max_steps = max_steps;
+        pt.refine_steps = refine;
+
+        PhaseTreeOpDesc hdr0{};
+        hdr0.op_code = static_cast<std::uint32_t>(PhaseTreeOpCode::sculpt_loft);
+        hdr0.combine_op = static_cast<std::uint32_t>(1u + sts.size());
+        hdr0.mat_id = 3u | (static_cast<std::uint32_t>(sts.size()) << 8u);
+        hdr0.aux = (1u << 31u);
+        hdr0.p0 = {0.0f, 0.0f, 0.0f, 0.28f};
+        hdr0.p1 = {0.0f, 0.158f, 0.016f, 1.0f / 2.2f};
+        hdr0.p2 = {0.075f, 0.0f, 0.0f, 0.0f};
+        pt.ops.push_back(hdr0);
+
+        PhaseTreeOpDesc hdr1{};
+        hdr1.op_code = static_cast<std::uint32_t>(PhaseTreeOpCode::sculpt_loft);
+        hdr1.p0 = {0.0f, 0.001f, 0.0005f, 0.0f};      // subtle handmade spine X curve
+        hdr1.p1 = {-0.004f, 0.002f, 0.004f, -0.004f}; // neck back -> face forward -> cranium back
+        pt.ops.push_back(hdr1);
+
+        for (const auto &s : sts) {
+            PhaseTreeOpDesc sop{};
+            sop.op_code = static_cast<std::uint32_t>(PhaseTreeOpCode::sculpt_loft);
+            sop.p0 = {s.y, s.r0, s.a1, s.b1};
+            sop.p1 = {s.a2, s.b2, s.a3, s.b3};
+            sop.p2 = {s.a4, s.b4, s.v, s.pool};
+            pt.ops.push_back(sop);
+        }
+
+        // Smooth-union button nose on front face (+Z)
+        PhaseTreeOpDesc nose{};
+        nose.op_code = static_cast<std::uint32_t>(PhaseTreeOpCode::ellipsoid);
+        nose.combine_op = static_cast<std::uint32_t>(PhaseTreeCombineOp::pt_phase_smooth_over);
+        nose.p0 = {0.0f, 0.070f, 0.064f, 0.0f};
+        nose.p1 = {0.010f, 0.0085f, 0.011f, 0.0f};
+        nose.p2 = {0.0f, 0.0f, 0.0f, 0.0065f};
+        nose.aux = 3u;
+        pt.ops.push_back(nose);
+
+        // Eye-socket subtle press on right & left face
+        for (float sx : {-1.0f, 1.0f}) {
+            PhaseTreeOpDesc ep{};
+            ep.op_code = static_cast<std::uint32_t>(PhaseTreeOpCode::sculpt_press);
+            ep.p0 = {sx * 0.025f, 0.088f, 0.056f, 0.016f};
+            ep.p1 = {sx * 0.36f, 0.08f, 0.929f, 0.0022f};
+            ep.p2 = {0.004f, 0.006f, 0.0f, 1.0f};
+            pt.ops.push_back(ep);
+        }
+
+        // Thin ceramic glaze coat (phase 2, 1.2 mm) + drip mask exposing neck base clay
+        PhaseTreeOpDesc coat{};
+        coat.op_code = static_cast<std::uint32_t>(PhaseTreeOpCode::pt_layered);
+        coat.p0[3] = 0.0012f;
+        coat.aux = 2u;
+        pt.ops.push_back(coat);
+
+        PhaseTreeOpDesc drip{};
+        drip.op_code = static_cast<std::uint32_t>(PhaseTreeOpCode::pt_drip_mask);
+        drip.p0 = {0.0f, 0.0f, 0.0f, 0.015f};
+        drip.p1 = {0.002f, 4.0f, 0.9f, 1.0f};
+        drip.aux = 2u;
+        pt.ops.push_back(drip);
+        return pt;
+    };
+
+    auto make_uv_probe_shader = []() {
+        using namespace psycles::compiler;
+        ShaderGraph g;
+        const auto geom = g.add_node(node_type::geometry, "LoftUVGeom");
+        const auto p2v = g.add_node(node_type::point_to_vector, "LoftUVP2V");
+        const auto v2c = g.add_node(node_type::vector_to_color, "LoftUVV2C");
+        const auto em = g.add_node(node_type::emission, "LoftUVEm");
+        require(g.connect({geom, "Parametric"}, p2v, "Point") &&
+                    g.connect({p2v, "Vector"}, v2c, "Vector") &&
+                    g.connect({v2c, "Color"}, em, "Color") &&
+                    g.set_input(em, "Strength", SocketValue::floating(1.0f)),
+                "case12 uv probe shader graph");
+        g.set_root(ShaderDomain::surface, OutputRef{em, "Closure"});
+        return g;
+    };
+
+    Mat4f y2z{};
+    for (auto &e : y2z.elements) { e = 0.0f; }
+    y2z.elements[0u] = 1.0f;
+    y2z.elements[6u] = 1.0f;
+    y2z.elements[9u] = -1.0f;
+    y2z.elements[15u] = 1.0f;
+
+    auto run_probe = [&](PhaseTreeGeometryDesc pt, const Mat4f &cam_xf, bool uv_mode) {
+        SceneSnapshot scene;
+        scene.revision = 1u;
+        const MaterialId m_probe{1u}, m_bg{2u};
+        scene.materials.emplace(
+            m_probe, MaterialDesc{.name = "probe", .shader = uv_mode ? make_uv_probe_shader() : make_phase_probe_shader()});
+        scene.materials.emplace(m_bg, MaterialDesc{.name = "bg", .shader = make_emission_shader({-1.0f, -1.0f, -1.0f}, 1.0f)});
+        scene.world_shader = m_bg;
+        pt.material_slots = {m_probe, m_probe, m_probe, m_probe, m_probe, m_probe, m_probe, m_probe};
+        scene.phasetree_geometries.emplace(GeometryId{130u}, std::move(pt));
+        scene.instances.emplace(InstanceId{131u}, InstanceDesc{.name = "head_inst", .geometry = GeometryId{130u}, .transform = y2z});
+        scene.cameras.emplace(CameraId{132u}, CameraDesc{
+            .name = "head_cam",
+            .projection = CameraProjection::perspective,
+            .transform = cam_xf,
+            .field_of_view = 24.0f * (kPi / 180.0f),
+            .horizontal_field_of_view = 24.0f * (kPi / 180.0f),
+            .sensor_fit = CameraSensorFit::vertical,
+            .near_clip = 0.001f,
+            .far_clip = 100.0f});
+        scene.active_camera = CameraId{132u};
+        return render_snapshot(engine, scene, W, H, 1u, 0u, {
+            {PassKind::combined, "combined", "", 4u},
+            {PassKind::depth, "depth", "", 1u},
+        });
+    };
+
+    // 3/4 portrait camera showing face, nose, eye-socket presses, crown dome, AND bare neck base!
+    const Mat4f hero_cam = make_look_at({0.20f, -0.42f, 0.14f}, {0.0f, 0.0f, 0.075f}, {0.0f, 0.0f, 1.0f});
+    const auto sink_std = run_probe(make_head_pt(0.38f, 512u, 8u), hero_cam, false);
+    const auto sink_ora = run_probe(make_head_pt(0.10f, 2048u, 12u), hero_cam, false);
+    const auto sink_uv = run_probe(make_head_pt(0.38f, 512u, 8u), hero_cam, true);
+
+    const auto *ds = sink_std.find(PassKind::depth);
+    const auto *d_o = sink_ora.find(PassKind::depth);
+    const auto *cs = sink_std.find(PassKind::combined);
+    const auto *co = sink_ora.find(PassKind::combined);
+    const auto *cuv = sink_uv.find(PassKind::combined);
+    require(ds && d_o && cs && co && cuv, "case12 missing passes");
+
+    int missed = 0, wrong_ph = 0, glaze_px = 0, neck_px = 0;
+    float v_min = 1.0f, v_max = 0.0f, max_err_mm = 0.0f;
+    for (std::size_t i = 0u; i < W * H; ++i) {
+        const float ph_s = cs->pixels[i * 4u + 0u];
+        const float ph_o = co->pixels[i * 4u + 0u];
+        if ((ph_o >= 0.0f) != (ph_s >= 0.0f)) {
+            ++missed;
+        } else if (ph_o >= 0.0f) {
+            if (std::fabs(ph_s - ph_o) > 0.25f) { ++wrong_ph; }
+            max_err_mm = std::max(max_err_mm, std::fabs(ds->pixels[i] - d_o->pixels[i]) * 1000.0f);
+            if (std::fabs(ph_s - 2.0f) < 0.25f) { ++glaze_px; }
+            if (std::fabs(ph_s - 3.0f) < 0.25f) { ++neck_px; }
+            const float vv = cuv->pixels[i * 4u + 1u];
+            v_min = std::min(v_min, vv);
+            v_max = std::max(v_max, vv);
+        }
+    }
+
+    std::cout << "[Case 12 SculptLoft Head] glaze_px=" << glaze_px
+              << " neck_clay_px=" << neck_px
+              << " v_range=[" << v_min << "," << v_max << "]"
+              << " missed=" << missed << " wrong_ph=" << wrong_ph
+              << " max_err=" << max_err_mm << "mm\n";
+
+    require(glaze_px > 600 && neck_px > 25, "case12 must show glazed head and bare neck base");
+    require(v_min < 0.20f && v_max > 0.85f, "case12 parametric UV v must span full head meridian");
+    require(missed == 0, "case12 grazing oracle detected missed hits on loft head");
+    require(wrong_ph == 0, "case12 grazing oracle detected wrong phase on loft head");
+    require(max_err_mm < 0.12f, "case12 hit error vs dense oracle too large");
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -1552,7 +1740,7 @@ int main(int argc, char **argv) {
         render::EngineConfig cfg{};
         render::Engine engine{device, cfg};
 
-        std::cout << "=== Psycles x PhaseTree 11-Case GPU Regression (" << backend << ") ===\n";
+        std::cout << "=== Psycles x PhaseTree 12-Case GPU Regression (" << backend << ") ===\n";
         test_case1_analytic_sphere(engine);
         test_case2_thin_shell(engine);
         test_case3_grazing_rays(engine);
@@ -1564,7 +1752,8 @@ int main(int argc, char **argv) {
         test_case9_groove_ring_field(engine);
         test_case10_glaze_fracture(engine);
         test_case11_revolve_profile_thin_bowl(engine);
-        std::cout << "=== ALL 11 PHASETREE REGRESSION CASES PASSED (" << backend << ") ===\n";
+        test_case12_sculpt_loft_asymmetric_head(engine);
+        std::cout << "=== ALL 12 PHASETREE REGRESSION CASES PASSED (" << backend << ") ===\n";
         return 0;
     } catch (const std::exception &e) {
         std::cerr << "PHASETREE TEST FAILED: " << e.what() << "\n";
