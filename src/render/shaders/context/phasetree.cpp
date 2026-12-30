@@ -33,8 +33,9 @@ void setup_phasetree_shader_data(
 
   sd.type = static_cast<unsigned>(abi::PRIMITIVE_PHASETREE);
   sd.prim = 0u;
-  sd.u = 0.0f;
-  sd.v = 0.0f;
+  sd.u = luisa::compute::select(0.0f, sample.surface_uv.y, sample.has_surface_uv);
+  sd.v = luisa::compute::select(
+      0.0f, 1.0f - sample.surface_uv.x - sample.surface_uv.y, sample.has_surface_uv);
 
   sd.P = core::transform::point(
       transforms.fetch_object_to_world(), sample.object_position);

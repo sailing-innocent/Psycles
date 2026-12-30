@@ -22,8 +22,8 @@ namespace psycles::apps::hf {
 // Slot 31 carries a fixed non-gray, non-opaque sentinel `(1.0, 0.5, 0.25, 0.5)`
 // so `images_upload.cpp` never compacts the texture to FLOAT1/FLOAT2, guaranteeing
 // identical GPU storage layout and 100% invariant SPIR-V across any scalar edit.
-inline constexpr std::uint32_t kMaterialUniformStripWidth = 32u;
-inline constexpr std::uint32_t kMaterialUniformSentinelSlot = 31u;
+inline constexpr std::uint32_t kMaterialUniformStripWidth = 64u;
+inline constexpr std::uint32_t kMaterialUniformSentinelSlot = 63u;
 
 struct MaterialUniformStrip {
     std::array<std::array<float, 4u>, kMaterialUniformStripWidth> texels{};

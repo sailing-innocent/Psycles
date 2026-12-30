@@ -284,7 +284,26 @@ struct SampledHat07History {
     return {{sep, "R"}, {sep, "G"}, {sep, "B"}, {img, "Alpha"}};
 }
 
-// Single authoritative 07 full-hat 4-zone parser (07-golden-hat.md Sec 2.2).
+[[nodiscard]] OutputRef build_revolve_parametric_uv_07(ShaderGraph &g) {
+    const auto geom = g.add_node(node_type::geometry, "RevParamGeom07");
+    const auto p2v = g.add_node(node_type::point_to_vector, "RevParamP2V07");
+    const auto v2c = g.add_node(node_type::vector_to_color, "RevParamV2C07");
+    const auto sep = g.add_node(node_type::separate_xyz, "RevParamSep07");
+    check(g.connect({geom, "Parametric"}, p2v, "Point") &&
+              g.connect({p2v, "Vector"}, v2c, "Vector") &&
+              g.connect({v2c, "Color"}, sep, "Vector"),
+          "rev_param_sep_07");
+    // Clamp V strictly inside (0, 1) while leaving U periodic for REPEAT extension
+    const auto v_clamped = make_clamp_range(g, {sep, "Y"}, 0.001f, 0.999f);
+    const auto uv = g.add_node(node_type::combine_xyz, "RevParamUV07");
+    check(g.connect({sep, "X"}, uv, "X") &&
+              g.connect(v_clamped, uv, "Y") &&
+              g.set_input(uv, "Z", SocketValue::floating(0.0f)),
+          "rev_param_uv_07");
+    return {uv, "Vector"};
+}
+
+// Single authoritative 07 full-hat / revolve 4-zone parser (07-golden-hat.md Sec 2.2 & Spike 3).
 // Used identically by Beauty BSDF, glaze06_bsdf diag, and glaze06_zones diag!
 void sample_hat_07_zones_once(
     ShaderGraph &g, OutputRef sep_x, OutputRef sep_y, OutputRef sep_z,
@@ -294,9 +313,13 @@ void sample_hat_07_zones_once(
         throw std::runtime_error{
             "MAT_GOLDEN_GLAZE_07 requires weather_env_map_path and weather_wear_map_path (never falls back to coupon)"};
     }
-    const auto w_uv = build_hat_meridian_disk_uv_07(g, sep_x, sep_y, sep_z, craft.weather_map_r_max_m);
-    const auto env = sample_data_rgba_07(g, w_uv, craft.weather_env_map_image_id, "Hat07WeatherEnv", "CLIP");
-    const auto wear = sample_data_rgba_07(g, w_uv, craft.weather_wear_map_image_id, "Hat07WeatherWear", "CLIP");
+    const bool is_rev_uv = (craft.weather_uv_mode == "revolve_parametric");
+    const auto w_uv = is_rev_uv
+        ? build_revolve_parametric_uv_07(g)
+        : build_hat_meridian_disk_uv_07(g, sep_x, sep_y, sep_z, craft.weather_map_r_max_m);
+    const char *tex_ext = is_rev_uv ? "REPEAT" : "CLIP";
+    const auto env = sample_data_rgba_07(g, w_uv, craft.weather_env_map_image_id, "Hat07WeatherEnv", tex_ext);
+    const auto wear = sample_data_rgba_07(g, w_uv, craft.weather_wear_map_image_id, "Hat07WeatherWear", tex_ext);
 
     const auto gd_attr = g.add_node(node_type::attribute, "Hat07GrooveDepth");
     check(g.set_property(gd_attr, "Attribute", SocketValue::string("hf:groove_depth")), "hat07_groove_depth");
@@ -420,14 +443,14 @@ struct AgedGlaze06Eval {
     // Symmetric kiln depth variation around target base_color (preserves nominal delta-EV!)
     auto col = make_const_color(g, p.base_color);
     if (p.kiln_mottle_strength > 1.0e-4f) {
-        const Vec3f deeper_amber{
+        const Vec3f deeper_amber = p.mottle_deep_color.value_or(Vec3f{
             p.base_color.x * 0.76f,
             p.base_color.y * 0.64f,
-            p.base_color.z * 0.42f};
-        const Vec3f warmer_honey{
+            p.base_color.z * 0.42f});
+        const Vec3f warmer_honey = p.mottle_light_color.value_or(Vec3f{
             std::min(p.base_color.x * 1.14f, 1.0f),
             std::min(p.base_color.y * 1.14f, 1.0f),
-            std::min(p.base_color.z * 1.05f, 1.0f)};
+            std::min(p.base_color.z * 1.05f, 1.0f)});
         const auto deep_w = make_math_scale(
             g, make_map_range(g, macro_n, 0.48f, 0.14f, 0.0f, 1.0f),
             std::clamp(p.kiln_mottle_strength, 0.0f, 0.65f));
@@ -744,10 +767,10 @@ struct AgedGlaze06Eval {
         }
         // Weathered coastal matte glaze patina: slightly desaturated, NEVER bleached creamy white!
         const float y_base = 0.2126f * p.base_color.x + 0.7152f * p.base_color.y + 0.0722f * p.base_color.z;
-        const Vec3f fog_col{
+        const Vec3f fog_col = p.fog_color.value_or(Vec3f{
             p.base_color.x * 0.62f + y_base * 0.34f,
             p.base_color.y * 0.62f + y_base * 0.32f,
-            p.base_color.z * 0.55f + y_base * 0.24f};
+            p.base_color.z * 0.55f + y_base * 0.24f});
         col = make_mix_color_const_b(g, make_math_scale(g, fog_m, 0.38f), col, fog_col);
         coat_weight = make_math_binary(
             g, node_type::multiply_float, coat_weight,
@@ -952,7 +975,8 @@ struct AgedGlaze06Eval {
                 coat_weight = make_mix_float_const_b(
                     g, make_math_scale(g, r_ctr, 0.50f), coat_weight, std::min(p.coat_weight + 0.18f, 0.72f));
                 // Dark mineral tide-line borders & runoff silt fans (matte)
-                col = make_mix_color_const_b(g, make_math_scale(g, r_rim, 0.72f), col, {0.105f, 0.065f, 0.026f});
+                const Vec3f rim_col = p.runoff_rim_color.value_or(Vec3f{0.105f, 0.065f, 0.026f});
+                col = make_mix_color_const_b(g, make_math_scale(g, r_rim, 0.72f), col, rim_col);
                 body_rough = make_clamp_range(
                     g, make_math_binary(g, node_type::add_float, body_rough, make_math_scale(g, r_rim, 0.44f)),
                     0.04f, 0.96f);
@@ -968,7 +992,8 @@ struct AgedGlaze06Eval {
                            g, make_math_binary(g, node_type::multiply_float, hat_hist->grip_rub,
                                                make_map_range(g, fine_break, 0.25f, 0.78f, 0.55f, 1.15f)),
                            p.hat07_rub_strength));
-                col = make_mix_color_const_b(g, make_math_scale(g, g_rub, 0.62f), col, {0.50f, 0.36f, 0.17f});
+                const Vec3f rub_col = p.rub_color.value_or(Vec3f{0.50f, 0.36f, 0.17f});
+                col = make_mix_color_const_b(g, make_math_scale(g, g_rub, 0.62f), col, rub_col);
                 body_rough = make_clamp_range(
                     g, make_math_binary(g, node_type::add_float, body_rough, make_math_scale(g, g_rub, 0.42f)),
                     0.04f, 0.96f);
@@ -994,7 +1019,8 @@ struct AgedGlaze06Eval {
                                                make_map_range(g, fine_break, 0.22f, 0.78f, 0.50f, 1.15f)),
                            p.hat07_deposit_strength));
                 // Warm coastal grey-brown matte ash/silt (distinct from glassy groove_depth amber pooling!)
-                col = make_mix_color_const_b(g, make_math_scale(g, dep_m, 0.78f), col, {0.165f, 0.125f, 0.072f});
+                const Vec3f dep_col = p.deposit_color.value_or(Vec3f{0.165f, 0.125f, 0.072f});
+                col = make_mix_color_const_b(g, make_math_scale(g, dep_m, 0.78f), col, dep_col);
                 body_rough = make_clamp_range(
                     g, make_math_binary(g, node_type::add_float, body_rough, make_math_scale(g, dep_m, 0.52f)),
                     0.04f, 0.96f);
@@ -1187,9 +1213,13 @@ struct AgedGlaze06Eval {
         const auto t25 = sample_uniform_texel(g, uid, 25u);
         const auto u_grv_ref_inv = decode_uniform_range(g, t24.a, 0.0f, 256.0f);
         const auto u_half_inv_rm = decode_uniform_range(g, t25.b, 0.0f, 8.0f);
-        const auto w_uv = build_hat_meridian_disk_uv_07_dyn(g, sep_x, sep_y, sep_z, u_half_inv_rm);
-        const auto env = sample_data_rgba_07(g, w_uv, craft->weather_env_map_image_id, "Hat07WeatherEnvU", "CLIP");
-        const auto wear = sample_data_rgba_07(g, w_uv, craft->weather_wear_map_image_id, "Hat07WeatherWearU", "CLIP");
+        const bool is_rev_uv = (craft->weather_uv_mode == "revolve_parametric");
+        const auto w_uv = is_rev_uv
+            ? build_revolve_parametric_uv_07(g)
+            : build_hat_meridian_disk_uv_07_dyn(g, sep_x, sep_y, sep_z, u_half_inv_rm);
+        const char *tex_ext = is_rev_uv ? "REPEAT" : "CLIP";
+        const auto env = sample_data_rgba_07(g, w_uv, craft->weather_env_map_image_id, "Hat07WeatherEnvU", tex_ext);
+        const auto wear = sample_data_rgba_07(g, w_uv, craft->weather_wear_map_image_id, "Hat07WeatherWearU", tex_ext);
         const auto gd_attr = g.add_node(node_type::attribute, "Hat07GrooveDepthU");
         check(g.set_property(gd_attr, "Attribute", SocketValue::string("hf:groove_depth")), "hat07_gd_u");
         const auto grv_norm = make_clamp01(
@@ -1678,6 +1708,9 @@ struct AgedGlaze06Eval {
 
         if (hat_hist) {
             const auto t22 = sample_uniform_texel(g, uid, 22u);
+            const auto t29 = sample_uniform_texel(g, uid, 29u);
+            const auto t30 = sample_uniform_texel(g, uid, 30u);
+            const auto t31 = sample_uniform_texel(g, uid, 31u);
             const auto u_hat07_dep = decode_uniform_range(g, t21.b, 0.0f, 2.0f);
             const auto u_hat07_rub = decode_uniform_range(g, t21.a, 0.0f, 2.0f);
             const auto fine_break = make_noise(g, obj_p, 38.0f, 4.0f, 0.62f, 0.18f);
@@ -1692,7 +1725,7 @@ struct AgedGlaze06Eval {
                        u_hat07_runoff));
             coat_rough = make_mix_float(g, make_math_scale(g, r_ctr, 0.55f), coat_rough, t22.r);
             coat_weight = make_mix_float(g, make_math_scale(g, r_ctr, 0.50f), coat_weight, t22.g);
-            col = make_mix_color_const_b(g, make_math_scale(g, r_rim, 0.72f), col, {0.105f, 0.065f, 0.026f});
+            col = make_dyn_mix_color(g, make_math_scale(g, r_rim, 0.72f), col, t29.color);
             body_rough = make_clamp_range(
                 g, make_math_binary(g, node_type::add_float, body_rough, make_math_scale(g, r_rim, 0.44f)), 0.04f, 0.96f);
             coat_rough = make_clamp_range(
@@ -1706,7 +1739,7 @@ struct AgedGlaze06Eval {
                        make_math_binary(g, node_type::multiply_float, hat_hist->grip_rub,
                                         make_map_range(g, fine_break, 0.25f, 0.78f, 0.55f, 1.15f)),
                        u_hat07_rub));
-            col = make_mix_color_const_b(g, make_math_scale(g, g_rub, 0.62f), col, {0.50f, 0.36f, 0.17f});
+            col = make_dyn_mix_color(g, make_math_scale(g, g_rub, 0.62f), col, t30.color);
             body_rough = make_clamp_range(
                 g, make_math_binary(g, node_type::add_float, body_rough, make_math_scale(g, g_rub, 0.42f)), 0.04f, 0.96f);
             coat_weight = make_math_binary(
@@ -1723,7 +1756,7 @@ struct AgedGlaze06Eval {
                        make_math_binary(g, node_type::multiply_float, dep_w,
                                         make_map_range(g, fine_break, 0.22f, 0.78f, 0.50f, 1.15f)),
                        u_hat07_dep));
-            col = make_mix_color_const_b(g, make_math_scale(g, dep_m, 0.78f), col, {0.165f, 0.125f, 0.072f});
+            col = make_dyn_mix_color(g, make_math_scale(g, dep_m, 0.78f), col, t31.color);
             body_rough = make_clamp_range(
                 g, make_math_binary(g, node_type::add_float, body_rough, make_math_scale(g, dep_m, 0.52f)), 0.04f, 0.96f);
             coat_rough = make_clamp_range(
@@ -1768,19 +1801,20 @@ struct AgedGlaze06Eval {
 MaterialUniformStrip pack_aged_glaze_06_uniforms(
     const AgedGlaze06Params &p, const CeramicMaterialParams *craft) {
     MaterialUniformStrip s;
-    const Vec3f deeper_amber{p.base_color.x * 0.76f, p.base_color.y * 0.64f, p.base_color.z * 0.42f};
-    const Vec3f warmer_honey{
+    const Vec3f deeper_amber = p.mottle_deep_color.value_or(
+        Vec3f{p.base_color.x * 0.76f, p.base_color.y * 0.64f, p.base_color.z * 0.42f});
+    const Vec3f warmer_honey = p.mottle_light_color.value_or(Vec3f{
         std::min(p.base_color.x * 1.14f, 1.0f),
         std::min(p.base_color.y * 1.14f, 1.0f),
-        std::min(p.base_color.z * 1.05f, 1.0f)};
+        std::min(p.base_color.z * 1.05f, 1.0f)});
     const Vec3f iron_col{p.base_color.x * 0.24f, p.base_color.y * 0.16f, p.base_color.z * 0.12f};
     const Vec3f pin_dark{p.base_color.x * 0.15f, p.base_color.y * 0.10f, p.base_color.z * 0.08f};
     const Vec3f pit_col{p.base_color.x * 0.56f, p.base_color.y * 0.48f, p.base_color.z * 0.42f + 0.0045f};
     const float y_base = 0.2126f * p.base_color.x + 0.7152f * p.base_color.y + 0.0722f * p.base_color.z;
-    const Vec3f fog_col{
+    const Vec3f fog_col = p.fog_color.value_or(Vec3f{
         p.base_color.x * 0.62f + y_base * 0.34f,
         p.base_color.y * 0.62f + y_base * 0.32f,
-        p.base_color.z * 0.55f + y_base * 0.24f};
+        p.base_color.z * 0.55f + y_base * 0.24f});
     const Vec3f lee_col{p.base_color.x * 0.90f, p.base_color.y * 0.84f, p.base_color.z * 0.70f};
     const Vec3f grip_col{
         std::min(p.base_color.x * 1.04f, 1.0f),
@@ -1936,6 +1970,9 @@ MaterialUniformStrip pack_aged_glaze_06_uniforms(
         pack_range(eu.z, -1.0f, 1.0f),
         pack_range(ev.x, -1.0f, 1.0f),
         pack_range(ev.z, -1.0f, 1.0f));
+    s.set_rgb_a(29u, p.runoff_rim_color.value_or(Vec3f{0.105f, 0.065f, 0.026f}), 0.0f);
+    s.set_rgb_a(30u, p.rub_color.value_or(Vec3f{0.50f, 0.36f, 0.17f}), 0.0f);
+    s.set_rgb_a(31u, p.deposit_color.value_or(Vec3f{0.165f, 0.125f, 0.072f}), 0.0f);
     return s;
 }
 

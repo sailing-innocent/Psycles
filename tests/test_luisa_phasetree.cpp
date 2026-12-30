@@ -1358,6 +1358,190 @@ void test_case10_glaze_fracture(render::Engine &engine) {
     require(nan_or_black_spikes == 0, "case10 shadow/bounce render produced NaN or negative spikes");
 }
 
+// Case 11: Spike 3 generic closed RevolveProfile thin-walled bowl (inner/outer walls,
+// everted rim, recessed foot ring, HarmonicMod, ThrowingRings, PT_LAYERED + PT_DRIP_MASK,
+// and continuous parametric (u_theta, s_arc_norm) separation between inner & outer walls).
+void test_case11_revolve_profile_thin_bowl(render::Engine &engine) {
+    constexpr std::uint32_t W = 64u, H = 64u;
+
+    // Closed CCW 2D meridian profile of a 150 mm diameter thin-walled ceramic bowl (m):
+    // Foot recess -> foot ring -> outer belly -> everted 4mm rim -> inner wall -> inner well!
+    struct V4 { float r, y, s, pool; };
+    const std::vector<V4> verts{
+        {0.000f, 0.007f, 0.000f, 0.000f},
+        {0.032f, 0.007f, 0.102f, 0.000f},
+        {0.034f, 0.000f, 0.125f, 0.000f},
+        {0.041f, 0.000f, 0.147f, 0.000f},
+        {0.043f, 0.011f, 0.183f, 0.004f},
+        {0.064f, 0.036f, 0.289f, 0.000f},
+        {0.072f, 0.068f, 0.394f, 0.000f},
+        {0.077f, 0.084f, 0.447f, 0.000f},
+        {0.075f, 0.086f, 0.456f, 0.000f},
+        {0.072f, 0.083f, 0.470f, 0.000f},
+        {0.066f, 0.064f, 0.533f, 0.000f},
+        {0.055f, 0.034f, 0.635f, 0.002f},
+        {0.034f, 0.018f, 0.718f, 0.009f},
+        {0.000f, 0.014f, 0.827f, 0.011f},
+    };
+
+    auto make_bowl_pt = [&](float relax, std::uint32_t max_steps, std::uint32_t refine) {
+        PhaseTreeGeometryDesc pt{};
+        pt.name = "revolve_thin_bowl";
+        pt.bounds_min = {-0.095f, -0.010f, -0.095f};
+        pt.bounds_max = {0.095f, 0.100f, 0.095f};
+        pt.surface_epsilon = 4.0e-5f;
+        pt.normal_epsilon = 2.0e-4f;
+        pt.step_relaxation = relax;
+        pt.max_steps = max_steps;
+        pt.refine_steps = refine;
+
+        const std::size_t n_verts = verts.size();
+        const std::size_t n_poly_ops = (n_verts + 2u) / 3u;
+        PhaseTreeOpDesc hdr0{};
+        hdr0.op_code = static_cast<std::uint32_t>(PhaseTreeOpCode::sculpt_revolve_profile);
+        hdr0.combine_op = static_cast<std::uint32_t>(2u + n_poly_ops);
+        hdr0.mat_id = 3u | (static_cast<std::uint32_t>(n_verts) << 8u); // phase 3 = stoneware clay
+        hdr0.aux = (1u << 31u);
+        hdr0.p0 = {0.0016f, 0.4f, 0.0008f, 1.1f}; // gentle non-circularity
+        hdr0.p1 = {0.0010f, 0.2f, 0.0005f, 0.9f}; // subtle handmade lip wave
+        hdr0.p2 = {0.025f, 0.025f, 0.075f, 1.0f / 1.85f};
+        pt.ops.push_back(hdr0);
+
+        PhaseTreeOpDesc hdr1{};
+        hdr1.op_code = static_cast<std::uint32_t>(PhaseTreeOpCode::sculpt_revolve_profile);
+        hdr1.p0 = {0.0f, 0.0f, 0.0f, 0.312f};
+        hdr1.p1 = {0.0045f, 0.00022f, 0.20f, 0.72f}; // subtle throwing rings
+        hdr1.p2 = {0.0032f, 0.00026f, 0.14f, 0.28f}; // lower-belly trimming marks
+        pt.ops.push_back(hdr1);
+
+        PhaseTreeOpDesc hdr2{};
+        hdr2.op_code = static_cast<std::uint32_t>(PhaseTreeOpCode::sculpt_revolve_profile);
+        hdr2.p0 = {18.0f, 0.35f, 0.095f, -0.010f};
+        hdr2.p1 = {0.100f, 0.0f, 0.0f, 0.0f};
+        pt.ops.push_back(hdr2);
+
+        for (std::size_t c = 0u; c < n_poly_ops; ++c) {
+            PhaseTreeOpDesc dop{};
+            dop.op_code = static_cast<std::uint32_t>(PhaseTreeOpCode::sculpt_revolve_profile);
+            for (std::size_t l = 0u; l < 3u; ++l) {
+                const std::size_t vi = c * 3u + l;
+                if (vi >= n_verts) { break; }
+                auto &dst = (l == 0u) ? dop.p0 : ((l == 1u) ? dop.p1 : dop.p2);
+                dst = {verts[vi].r, verts[vi].y, verts[vi].s, verts[vi].pool};
+            }
+            pt.ops.push_back(dop);
+        }
+
+        // Glaze coat (phase 2, 2.2 mm) + wavy drip mask exposing foot ring below y=18 mm!
+        PhaseTreeOpDesc coat{};
+        coat.op_code = static_cast<std::uint32_t>(PhaseTreeOpCode::pt_layered);
+        coat.p0[3] = 0.0022f;
+        coat.aux = 2u;
+        pt.ops.push_back(coat);
+
+        PhaseTreeOpDesc drip{};
+        drip.op_code = static_cast<std::uint32_t>(PhaseTreeOpCode::pt_drip_mask);
+        drip.p0 = {0.0f, 0.0f, 0.0f, 0.024f};
+        drip.p1 = {0.003f, 5.0f, 1.7f, 1.0f};
+        drip.aux = 2u;
+        pt.ops.push_back(drip);
+        return pt;
+    };
+
+    auto make_uv_probe_shader = []() {
+        using namespace psycles::compiler;
+        ShaderGraph g;
+        const auto geom = g.add_node(node_type::geometry, "UVGeom");
+        const auto p2v = g.add_node(node_type::point_to_vector, "UVP2V");
+        const auto v2c = g.add_node(node_type::vector_to_color, "UVV2C");
+        const auto em = g.add_node(node_type::emission, "UVEm");
+        require(g.connect({geom, "Parametric"}, p2v, "Point") &&
+                    g.connect({p2v, "Vector"}, v2c, "Vector") &&
+                    g.connect({v2c, "Color"}, em, "Color") &&
+                    g.set_input(em, "Strength", SocketValue::floating(1.0f)),
+                "case11 uv probe shader graph");
+        g.set_root(ShaderDomain::surface, OutputRef{em, "Closure"});
+        return g;
+    };
+
+    Mat4f y2z{};
+    for (auto &e : y2z.elements) { e = 0.0f; }
+    y2z.elements[0u] = 1.0f;
+    y2z.elements[6u] = 1.0f;
+    y2z.elements[9u] = -1.0f;
+    y2z.elements[15u] = 1.0f;
+
+    auto run_probe = [&](PhaseTreeGeometryDesc pt, const Mat4f &cam_xf, bool uv_mode) {
+        SceneSnapshot scene;
+        scene.revision = 1u;
+        const MaterialId m_probe{1u}, m_bg{2u};
+        scene.materials.emplace(
+            m_probe, MaterialDesc{.name = "probe", .shader = uv_mode ? make_uv_probe_shader() : make_phase_probe_shader()});
+        scene.materials.emplace(m_bg, MaterialDesc{.name = "bg", .shader = make_emission_shader({-1.0f, -1.0f, -1.0f}, 1.0f)});
+        scene.world_shader = m_bg;
+        pt.material_slots = {m_probe, m_probe, m_probe, m_probe, m_probe, m_probe, m_probe, m_probe};
+        scene.phasetree_geometries.emplace(GeometryId{120u}, std::move(pt));
+        scene.instances.emplace(InstanceId{121u}, InstanceDesc{.name = "bowl_inst", .geometry = GeometryId{120u}, .transform = y2z});
+        scene.cameras.emplace(CameraId{122u}, CameraDesc{
+            .name = "bowl_cam",
+            .projection = CameraProjection::perspective,
+            .transform = cam_xf,
+            .field_of_view = 26.0f * (kPi / 180.0f),
+            .horizontal_field_of_view = 26.0f * (kPi / 180.0f),
+            .sensor_fit = CameraSensorFit::vertical,
+            .near_clip = 0.001f,
+            .far_clip = 100.0f});
+        scene.active_camera = CameraId{122u};
+        return render_snapshot(engine, scene, W, H, 1u, 0u, {
+            {PassKind::combined, "combined", "", 4u},
+            {PassKind::depth, "depth", "", 1u},
+        });
+    };
+
+    // 25-deg oblique view showing BOTH exterior wall, foot ring, everted lip, AND interior well!
+    const Mat4f hero_cam = make_look_at({0.0f, -0.36f, 0.21f}, {0.0f, 0.0f, 0.042f}, {0.0f, 0.0f, 1.0f});
+    const auto sink_std = run_probe(make_bowl_pt(0.62f, 384u, 8u), hero_cam, false);
+    const auto sink_ora = run_probe(make_bowl_pt(0.10f, 2048u, 12u), hero_cam, false);
+    const auto sink_uv = run_probe(make_bowl_pt(0.62f, 384u, 8u), hero_cam, true);
+
+    const auto *ds = sink_std.find(PassKind::depth);
+    const auto *d_o = sink_ora.find(PassKind::depth);
+    const auto *cs = sink_std.find(PassKind::combined);
+    const auto *co = sink_ora.find(PassKind::combined);
+    const auto *cuv = sink_uv.find(PassKind::combined);
+    require(ds && d_o && cs && co && cuv, "case11 missing passes");
+
+    int missed = 0, wrong_ph = 0, glaze_px = 0, clay_px = 0, inner_uv_px = 0, outer_uv_px = 0;
+    float max_err_mm = 0.0f;
+    for (std::size_t i = 0u; i < W * H; ++i) {
+        const float ph_s = cs->pixels[i * 4u + 0u];
+        const float ph_o = co->pixels[i * 4u + 0u];
+        if ((ph_o >= 0.0f) != (ph_s >= 0.0f)) {
+            ++missed;
+        } else if (ph_o >= 0.0f) {
+            if (std::fabs(ph_s - ph_o) > 0.25f) { ++wrong_ph; }
+            max_err_mm = std::max(max_err_mm, std::fabs(ds->pixels[i] - d_o->pixels[i]) * 1000.0f);
+            if (std::fabs(ph_s - 2.0f) < 0.25f) { ++glaze_px; }
+            if (std::fabs(ph_s - 3.0f) < 0.25f) { ++clay_px; }
+            const float s_arc = cuv->pixels[i * 4u + 1u];
+            if (s_arc > 0.50f && s_arc <= 1.0f) { ++inner_uv_px; }
+            if (s_arc > 0.05f && s_arc < 0.45f) { ++outer_uv_px; }
+        }
+    }
+
+    std::cout << "[Case 11 RevolveProfile Bowl] glaze_px=" << glaze_px
+              << " clay_foot_px=" << clay_px
+              << " inner_uv_px=" << inner_uv_px << " outer_uv_px=" << outer_uv_px
+              << " missed=" << missed << " wrong_ph=" << wrong_ph
+              << " max_err=" << max_err_mm << "mm\n";
+
+    require(glaze_px > 200 && clay_px > 40, "case11 must show both glazed wall and unglazed foot clay");
+    require(inner_uv_px > 100 && outer_uv_px > 100, "case11 parametric UV must separate inner and outer walls");
+    require(missed == 0, "case11 grazing oracle detected missed hits on thin bowl");
+    require(wrong_ph == 0, "case11 grazing oracle detected wrong phase on thin bowl");
+    require(max_err_mm < 0.12f, "case11 hit error vs dense oracle too large");
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -1368,7 +1552,7 @@ int main(int argc, char **argv) {
         render::EngineConfig cfg{};
         render::Engine engine{device, cfg};
 
-        std::cout << "=== Psycles x PhaseTree 10-Case GPU Regression (" << backend << ") ===\n";
+        std::cout << "=== Psycles x PhaseTree 11-Case GPU Regression (" << backend << ") ===\n";
         test_case1_analytic_sphere(engine);
         test_case2_thin_shell(engine);
         test_case3_grazing_rays(engine);
@@ -1379,7 +1563,8 @@ int main(int argc, char **argv) {
         test_case8_brim_gesture_bend_and_equal_coat(engine);
         test_case9_groove_ring_field(engine);
         test_case10_glaze_fracture(engine);
-        std::cout << "=== ALL 10 PHASETREE REGRESSION CASES PASSED (" << backend << ") ===\n";
+        test_case11_revolve_profile_thin_bowl(engine);
+        std::cout << "=== ALL 11 PHASETREE REGRESSION CASES PASSED (" << backend << ") ===\n";
         return 0;
     } catch (const std::exception &e) {
         std::cerr << "PHASETREE TEST FAILED: " << e.what() << "\n";
