@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ceramic_materials.h"
+#include "material_uniforms.h"
 
 #include <psycles/core/math.h>
 #include <psycles/scene/shader_graph.h>
@@ -94,7 +95,16 @@ struct AgedGlaze06Params {
     float a0_brush_scale{38.0f};
     float a0_edge_patina_width{0.0075f};
     float a0_edge_patina_strength{0.0f};
+
+    // Spike 2C: Optional runtime material uniform strip (32x1 RGBA16-UNORM -> FLOAT4).
+    // When non-zero, all runtime scalars/colors are read via Closest point-sampled texture
+    // instead of baked into SPIR-V constants (0 -> exact legacy constant reference path).
+    std::uint64_t uniform_image_id{0u};
 };
+
+// Pack all AgedGlaze06 / MAT_GOLDEN_GLAZE_07 runtime scalars & colors into a 32x1 uniform strip.
+[[nodiscard]] MaterialUniformStrip pack_aged_glaze_06_uniforms(
+    const AgedGlaze06Params &params, const CeramicMaterialParams *craft = nullptr);
 
 // Build isolated Experiment 06 (MAT_AGED_GLAZE_06) or Experiment 07 (MAT_GOLDEN_GLAZE_07) BSDF graph.
 // MAT_GOLDEN_GLAZE_07 throws if required full-hat weather maps are missing (never falls back to coupon).

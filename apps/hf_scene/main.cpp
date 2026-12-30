@@ -56,6 +56,8 @@ struct CliOptions {
     std::vector<float> turntable_angles_deg;              // optional batch turntable angles
     std::vector<float> light_sweep_angles_deg;            // optional fixed-camera light-sweep angles
     std::vector<float> focus_sweep_m;                     // optional rack-focus distances (m)
+    std::vector<fs::path> scalar_preview_scenes;          // Spike 2C: batch scalar-edit preview scenes in one warm Engine
+    bool use_material_uniforms{true};                     // Spike 2C: runtime material uniform strips (default ON)
     std::optional<std::uint32_t> spp;
     std::optional<std::uint32_t> chunk_spp;
     std::optional<std::uint32_t> seed;
@@ -129,6 +131,8 @@ CliOptions parse_cli(int argc, char **argv) {
                          "  --out-dir DIR           Output directory for PFM passes + receipt JSON\n"
                          "  --stem NAME             Output file stem (default: n1_hat)\n"
                          "  --skip-phase-pass       Skip 1-spp box-filtered phase_id diagnostic pass\n"
+                         "  --no-material-uniforms  Disable runtime material uniform strips (exact legacy constant reference path)\n"
+                         "  --scalar-preview-scenes F1,F2,... Render multiple scalar-edited scenes sequentially in one warm Engine\n"
                       << apps::device_help;
             std::exit(0);
         } else if (key == "--scene") { o.scene_path = fs::path{arg()}; }
@@ -177,6 +181,17 @@ CliOptions parse_cli(int argc, char **argv) {
         else if (key == "--max-steps") { o.max_steps = parse_num<std::uint32_t>(arg()); }
         else if (key == "--refine-steps") { o.refine_steps = parse_num<std::uint32_t>(arg()); }
         else if (key == "--skip-phase-pass") { o.skip_phase_pass = true; }
+        else if (key == "--no-material-uniforms") { o.use_material_uniforms = false; }
+        else if (key == "--scalar-preview-scenes") {
+            const auto sv = arg();
+            for (std::size_t pos = 0u; pos < sv.size();) {
+                const std::size_t next = sv.find(',', pos);
+                const auto tok = (next == std::string_view::npos) ? sv.substr(pos) : sv.substr(pos, next - pos);
+                if (!tok.empty()) { o.scalar_preview_scenes.emplace_back(std::string{tok}); }
+                if (next == std::string_view::npos) { break; }
+                pos = next + 1u;
+            }
+        }
         else { throw std::runtime_error{"unknown option: " + std::string{key}}; }
     }
     if (o.devices.backend.empty()) { o.devices.backend = "cuda"; }
@@ -702,8 +717,13 @@ void read_vec3_into(yyjson_val *arr, float dst[3], float d0 = 0.0f, float d1 = 0
             op.p1[2] = rd[2] * kDeg2Rad;
             read_vec3_into(yyjson_obj_get(od, "scale"), op.p2.data(), 1.0f, 1.0f, 1.0f);
         } break;
-        default:
+        case Op::pt_push:
+        case Op::pt_pop_over:
+        case Op::pt_pop_under:
             break;
+        default:
+            throw std::runtime_error{
+                "Unhandled PhaseTree op in parse_phasetree_op: " + req_str(od, "op", "phasetree.op")};
     }
     return op;
 }
@@ -735,7 +755,7 @@ struct LoadedHfScene {
 
 [[nodiscard]] LoadedHfScene load_hf_scene_ir(
     const fs::path &path, const std::string &mode, const std::string &camera_override,
-    std::optional<std::uint32_t> height_override) {
+    std::optional<std::uint32_t> height_override, bool use_material_uniforms = true) {
     std::ifstream ifs{path, std::ios::binary};
     if (!ifs) {
         throw std::runtime_error{"Failed to open Scene IR file: " + path.string()};
@@ -1008,9 +1028,25 @@ struct LoadedHfScene {
             throw std::runtime_error{"Scene IR references unknown material: " + mname};
         }
         if (!mat_emitted[mname]) {
-            const auto &mp = mat_params.at(mname);
-            const auto &a6 = aged06_params.at(mname);
+            auto mp = mat_params.at(mname);
+            auto a6 = aged06_params.at(mname);
             const bool is_g06_07 = (mp.archetype == "MAT_AGED_GLAZE_06" || mp.archetype == "MAT_GOLDEN_GLAZE_07");
+            if (use_material_uniforms && mode == "beauty") {
+                if (is_g06_07) {
+                    const ImageId uid{next_id++};
+                    out.beauty_scene.images.emplace(
+                        uid, make_uniform_strip_image_desc(mname, pack_aged_glaze_06_uniforms(a6, &mp)));
+                    a6.uniform_image_id = uid.value;
+                } else if (mp.archetype == "MAT_REPAIR_PAINT" ||
+                           (mp.archetype != "MAT_CRACKLED_GLAZE" && mp.coat_weight <= 0.25f &&
+                            mp.archetype != "MAT_STUDIO_SWEEP" && mp.archetype != "MAT_GREY_CLAY" &&
+                            mp.archetype != "MAT_HAMMERED_BRONZE" && mp.metallic <= 0.5f)) {
+                    const ImageId uid{next_id++};
+                    out.beauty_scene.images.emplace(
+                        uid, make_uniform_strip_image_desc(mname, pack_ceramic_material_uniforms(mp)));
+                    mp.uniform_image_id = uid.value;
+                }
+            }
             ShaderGraph sg = (mode == "glaze06_bsdf")
                 ? build_aged_glaze_06_bsdf_diag_graph(a6, !is_g06_07, &mp)
                 : (mode == "glaze06_zones")
@@ -1588,7 +1624,7 @@ int main(int argc, char **argv) try {
     if (!o.devices.prepare(argv[0])) { return 1; }
     if (o.devices.list_devices) { return 0; }
 
-    auto loaded = load_hf_scene_ir(o.scene_path, o.mode, o.camera_name, o.height);
+    auto loaded = load_hf_scene_ir(o.scene_path, o.mode, o.camera_name, o.height, o.use_material_uniforms);
     const std::uint32_t width = o.width.value_or(loaded.default_width);
     const std::uint32_t height = o.height.value_or(loaded.default_height);
     const std::uint32_t spp = o.spp.value_or(loaded.default_spp);
@@ -1686,6 +1722,45 @@ int main(int argc, char **argv) try {
             {PassKind::glossy_direct, "glossy_direct", "", 3u},
             {PassKind::glossy_indirect, "glossy_indirect", "", 3u},
         };
+    }
+
+    // Spike 2C: Batch scalar-edit preview mode (reuses one warm Device/Engine across edited Scene IRs)
+    if (!o.scalar_preview_scenes.empty()) {
+        std::ostringstream report;
+        report << std::fixed << std::setprecision(4) << "{\n  \"material_uniforms\": "
+               << (o.use_material_uniforms ? "true" : "false") << ",\n  \"variants\": [\n";
+        for (std::size_t vi = 0u; vi < o.scalar_preview_scenes.size(); ++vi) {
+            const auto tv0 = Clock::now();
+            auto v_loaded = load_hf_scene_ir(
+                o.scalar_preview_scenes[vi], o.mode, o.camera_name, o.height, o.use_material_uniforms);
+            const auto tc0 = Clock::now();
+            auto compiled = engine.compile_scene(v_loaded.beauty_scene);
+            if (!compiled.ok()) {
+                for (const auto &d : compiled.diagnostics) { std::cerr << "compile error: " << d.message << "\n"; }
+                return 1;
+            }
+            auto session = engine.create_session(*compiled.scene, settings);
+            const double c_s = std::chrono::duration<double>(Clock::now() - tc0).count();
+            const auto tr0 = Clock::now();
+            io::MemoryOutputSink sink;
+            render_chunked(*session, sink);
+            const double r_s = std::chrono::duration<double>(Clock::now() - tr0).count();
+            const double tot_s = std::chrono::duration<double>(Clock::now() - tv0).count();
+            std::ostringstream vstem;
+            vstem << o.stem << "_v" << std::setw(3) << std::setfill('0') << vi;
+            write_pass_pfm(sink, PassKind::combined, o.out_dir / (vstem.str() + ".pfm"));
+            report << "    {\"index\": " << vi << ", \"scene_id\": \"" << v_loaded.scene_id
+                   << "\", \"compile_s\": " << c_s << ", \"render_s\": " << r_s
+                   << ", \"total_s\": " << tot_s << "}"
+                   << (vi + 1u < o.scalar_preview_scenes.size() ? "," : "") << "\n";
+            std::cout << "[psycles_render_hf_scene] SCALAR_PREVIEW v" << vi
+                      << " scene=" << v_loaded.scene_id
+                      << " compile=" << c_s << "s render=" << r_s << "s total=" << tot_s << "s\n";
+        }
+        report << "  ]\n}\n";
+        std::ofstream rf{o.out_dir / (o.stem + ".scalar_preview_receipt.json")};
+        rf << report.str();
+        return 0;
     }
 
     // Batch focus-sweep mode: fixed camera & lights, pull thin-lens focus distance across frames!
@@ -1829,6 +1904,7 @@ int main(int argc, char **argv) try {
                << "  \"camera\": \"" << loaded.camera_name << "\",\n"
                << "  \"backend\": \"" << o.devices.backend << "\",\n"
                << "  \"mode\": \"" << o.mode << "\",\n"
+               << "  \"material_uniforms\": " << (o.use_material_uniforms ? "true" : "false") << ",\n"
                << "  \"width\": " << width << ",\n"
                << "  \"height\": " << height << ",\n"
                << "  \"spp\": " << spp << ",\n"

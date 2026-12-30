@@ -1,5 +1,7 @@
 #pragma once
 
+#include "material_uniforms.h"
+
 #include <psycles/core/math.h>
 #include <psycles/scene/shader_graph.h>
 
@@ -98,7 +100,14 @@ struct CeramicMaterialParams {
     float paint_brush_strength{0.28f};
     float paint_scratch_strength{0.35f};
     float paint_edge_wear{0.40f};
+
+    // Spike 2C: Optional runtime material uniform strip (0 -> exact legacy constant path).
+    std::uint64_t uniform_image_id{0u};
 };
+
+// Pack CeramicMaterialParams (MAT_STONEWARE_BISQUE / MAT_REPAIR_PAINT) into a 32x1 uniform strip.
+[[nodiscard]] MaterialUniformStrip pack_ceramic_material_uniforms(
+    const CeramicMaterialParams &params);
 
 // Build museum-grade procedural Cycles SVM shaders for HF Scene IR ceramic archetypes.
 [[nodiscard]] scene::ShaderGraph build_ceramic_material_graph(
