@@ -1282,11 +1282,515 @@ struct SampledDataRgba {
     return g;
 }
 
+// --- Spike 2C: Runtime Material Uniform Buffer paths for Bisque & Repair Paint ---
+
+[[nodiscard]] OutputRef make_noise_dyn_cm(
+    ShaderGraph &g, OutputRef pos_vec, OutputRef scale_ref, float detail,
+    float roughness, float distortion = 0.0f) {
+    const auto n = g.add_node(node_type::noise_texture, "Noise3DDynCM");
+    check(g.set_property(n, "Dimensions", SocketValue::unsigned_integer(3u)) &&
+              g.set_property(n, "Normalize", SocketValue::boolean(true)) &&
+              g.set_property(n, "NoiseType", SocketValue::string("FBM")) &&
+              g.connect(pos_vec, n, "Vector") &&
+              g.connect(scale_ref, n, "Scale") &&
+              g.set_input(n, "Detail", SocketValue::floating(detail)) &&
+              g.set_input(n, "Roughness", SocketValue::floating(roughness)) &&
+              g.set_input(n, "Distortion", SocketValue::floating(distortion)),
+          "noise_dyn_cm");
+    return {n, "Factor"};
+}
+
+[[nodiscard]] OutputRef make_voronoi_dyn_cm(
+    ShaderGraph &g, OutputRef pos_vec, OutputRef scale_ref, const char *feature,
+    float randomness = 1.0f) {
+    const auto n = g.add_node(node_type::voronoi_texture, "Voronoi3DDynCM");
+    check(g.set_property(n, "Dimensions", SocketValue::unsigned_integer(3u)) &&
+              g.set_property(n, "Feature", SocketValue::string(feature)) &&
+              g.set_property(n, "DistanceMetric", SocketValue::string("EUCLIDEAN")) &&
+              g.connect(pos_vec, n, "Vector") &&
+              g.connect(scale_ref, n, "Scale") &&
+              g.set_input(n, "Randomness", SocketValue::floating(randomness)),
+          "voronoi_dyn_cm");
+    return {n, "Distance"};
+}
+
+[[nodiscard]] OutputRef make_bump_dyn_cm(
+    ShaderGraph &g, OutputRef height, OutputRef strength_ref, OutputRef distance_ref) {
+    const auto n = g.add_node(node_type::bump, "BumpDynCM");
+    check(g.connect(height, n, "Height") &&
+              g.connect(strength_ref, n, "Strength") &&
+              g.connect(distance_ref, n, "Distance") &&
+              g.set_input(n, "FilterWidth", SocketValue::floating(0.1f)),
+          "bump_dyn_cm");
+    return {n, "Normal"};
+}
+
+[[nodiscard]] OutputRef build_hat_meridian_disk_uv_dyn_cm(
+    ShaderGraph &g, OutputRef sep_p_x, OutputRef sep_p_y, OutputRef sep_p_z, OutputRef half_inv_rm) {
+    const auto x2 = make_math_binary(g, node_type::multiply_float, sep_p_x, sep_p_x);
+    const auto z2 = make_math_binary(g, node_type::multiply_float, sep_p_z, sep_p_z);
+    const auto r2 = make_math_binary(g, node_type::add_float, x2, z2);
+    const auto r_n = g.add_node(node_type::math, "HatDiskRDyn");
+    check(g.set_property(r_n, "Operation", SocketValue::string("SQRT")) &&
+              g.set_property(r_n, "Clamp", SocketValue::boolean(false)) &&
+              g.connect(r2, r_n, "A"),
+          "hat_disk_r_dyn");
+    const OutputRef r{r_n, "Value"};
+
+    const auto t_crown = make_map_range(g, sep_p_y, 0.355f, 0.405f, 0.0f, 1.0f, true, "SMOOTHSTEP");
+    const auto r_floor = make_map_range(g, t_crown, 0.0f, 1.0f, 0.165f, 0.0f, true, "LINEAR");
+    const auto diff_r = make_math_binary(g, node_type::subtract_float, r_floor, r);
+    const auto add_r_n = g.add_node(node_type::maximum_float, "HatDiskAddRDyn");
+    check(g.connect(diff_r, add_r_n, "A") &&
+              g.set_input(add_r_n, "B", SocketValue::floating(0.0f)),
+          "hat_disk_add_r_dyn");
+    const auto add_y = make_map_range(g, sep_p_y, 0.375f, -0.225f, 0.0f, 0.600f, true, "LINEAR");
+    const auto s_extra = make_math_binary(g, node_type::add_float, {add_r_n, "Value"}, add_y);
+
+    const auto r_safe_n = g.add_node(node_type::maximum_float, "HatDiskRSafeDyn");
+    check(g.connect(r, r_safe_n, "A") &&
+              g.set_input(r_safe_n, "B", SocketValue::floating(1.0e-4f)),
+          "hat_disk_rsafe_dyn");
+    const auto ratio_n = g.add_node(node_type::math, "HatDiskRatioDyn");
+    check(g.set_property(ratio_n, "Operation", SocketValue::string("DIVIDE")) &&
+              g.set_property(ratio_n, "Clamp", SocketValue::boolean(false)) &&
+              g.connect(s_extra, ratio_n, "A") &&
+              g.connect({r_safe_n, "Value"}, ratio_n, "B"),
+          "hat_disk_ratio_dyn");
+    const auto scale = make_math_add_const(g, {ratio_n, "Value"}, 1.0f);
+    const auto u_tex = make_math_add_const(
+        g, make_math_binary(g, node_type::multiply_float,
+                            make_math_binary(g, node_type::multiply_float, sep_p_x, scale), half_inv_rm),
+        0.5f);
+    const auto v_tex = make_math_add_const(
+        g, make_math_binary(g, node_type::multiply_float,
+                            make_math_binary(g, node_type::multiply_float, sep_p_z, scale), half_inv_rm),
+        0.5f);
+    const auto uv = g.add_node(node_type::combine_xyz, "HatMeridianUVDyn");
+    check(g.connect(u_tex, uv, "X") && g.connect(v_tex, uv, "Y") &&
+              g.set_input(uv, "Z", SocketValue::floating(0.0f)),
+          "hat_meridian_uv_dyn");
+    return {uv, "Vector"};
+}
+
+[[nodiscard]] ShaderGraph build_stoneware_bisque_graph_uniform(const CeramicMaterialParams &p) {
+    ShaderGraph g;
+    const std::uint64_t uid = p.uniform_image_id;
+
+    const auto obj_attr = g.add_node(node_type::attribute, "HFObjectP");
+    check(g.set_property(obj_attr, "Attribute", SocketValue::string("hf:object_p")), "bisque_obj_p_u");
+    const OutputRef obj_p{obj_attr, "Vector"};
+
+    const auto prox_attr = g.add_node(node_type::attribute, "HFPhaseProx");
+    check(g.set_property(prox_attr, "Attribute", SocketValue::string("hf:phase_proximity")), "bisque_prox_u");
+    const OutputRef prox{prox_attr, "Fac"};
+
+    const auto t0 = sample_uniform_texel(g, uid, 0u);
+    const auto t1 = sample_uniform_texel(g, uid, 1u);
+    const auto t2 = sample_uniform_texel(g, uid, 2u);
+    const auto t3 = sample_uniform_texel(g, uid, 3u);
+    const auto t4 = sample_uniform_texel(g, uid, 4u);
+    const auto t5 = sample_uniform_texel(g, uid, 5u);
+    const auto t6 = sample_uniform_texel(g, uid, 6u);
+
+    const auto u_grain_scale = decode_uniform_range(g, t4.r, 0.0f, 1024.0f);
+    const auto u_speck_scale1 = decode_uniform_range(g, t4.g, 0.0f, 1024.0f);
+    const auto u_speck_scale2 = decode_uniform_range(g, t4.b, 0.0f, 1024.0f);
+    const auto u_ior = decode_uniform_range(g, t4.a, 0.0f, 4.0f);
+    const auto u_ep_inv = decode_uniform_range(g, t5.b, 0.0f, 256.0f);
+    const auto u_gb_dist = decode_uniform_range(g, t6.r, 0.0f, 0.05f);
+
+    const auto broad_clay = make_noise(g, obj_p, 16.0f, 4.0f, 0.60f, 0.16f);
+    const auto med_clay = make_noise(g, obj_p, 64.0f, 5.0f, 0.68f);
+    const auto sandy_grain = make_noise_dyn_cm(g, obj_p, u_grain_scale, 6.0f, 0.76f);
+
+    auto col = make_dyn_mix_color(
+        g, make_map_range(g, broad_clay, 0.25f, 0.78f, 0.0f, 0.62f),
+        t0.color, t1.color);
+    col = make_dyn_mix_color(
+        g, make_map_range(g, sandy_grain, 0.22f, 0.62f, 0.32f, 0.0f),
+        col, t2.color);
+
+    const auto grog_v1 = make_voronoi_dyn_cm(g, obj_p, u_speck_scale1, "F1", 0.96f);
+    const auto grog_m1 = make_math_binary(
+        g, node_type::multiply_float,
+        make_map_range(g, grog_v1, 0.0f, 0.165f, 1.0f, 0.0f), t5.r);
+    const auto grog_v2 = make_voronoi_dyn_cm(g, obj_p, u_speck_scale2, "F1", 0.97f);
+    const auto grog_m2 = make_math_binary(
+        g, node_type::multiply_float,
+        make_map_range(g, grog_v2, 0.0f, 0.145f, 1.0f, 0.0f), t5.g);
+    const auto grog_mask = make_math_binary(g, node_type::maximum_float, grog_m1, grog_m2);
+    col = make_mix_color_const_b(g, grog_mask, col, {0.11f, 0.062f, 0.026f});
+
+    const auto rim_stain = make_math_binary(
+        g, node_type::multiply_float,
+        make_map_range(g, make_math_binary(g, node_type::multiply_float, prox, u_ep_inv), 0.0f, 1.0f, 1.0f, 0.0f),
+        t3.a);
+    col = make_dyn_mix_color(g, rim_stain, col, t3.color);
+
+    auto h_bisque = make_math_binary(
+        g, node_type::subtract_float,
+        make_math_binary(g, node_type::add_float,
+                         make_math_scale(g, med_clay, 0.45f),
+                         make_math_scale(g, sandy_grain, 0.72f)),
+        make_math_scale(g, grog_mask, 0.45f));
+
+    auto rough = make_dyn_lerp_float(g, make_clamp01(g, sandy_grain), t0.a, t1.a);
+
+    OutputRef bisque_coat_w = make_map_range(g, broad_clay, 0.0f, 1.0f, 0.0f, 0.0f, true, "LINEAR");
+    std::optional<OutputRef> sep_x, sep_y, sep_z;
+    auto ensure_sep = [&]() {
+        if (!sep_x) {
+            const auto sep = g.add_node(node_type::separate_xyz, "BisqueObjPXYZU");
+            check(g.connect({obj_attr, "Color"}, sep, "Vector"), "bisque_sep_xyz_u");
+            sep_x = OutputRef{sep, "X"};
+            sep_y = OutputRef{sep, "Y"};
+            sep_z = OutputRef{sep, "Z"};
+        }
+    };
+
+    if (p.fracture_attr_map_image_id != 0u) {
+        ensure_sep();
+        const auto t7 = sample_uniform_texel(g, uid, 7u);
+        const auto t8 = sample_uniform_texel(g, uid, 8u);
+        const auto t9 = sample_uniform_texel(g, uid, 9u);
+        const auto u_cy_min = decode_uniform_range(g, t8.g, -1.0f, 1.0f);
+        const auto u_half_inv_ext = decode_uniform_range(g, t8.b, 0.0f, 16.0f);
+        const auto eu_x = decode_uniform_range(g, t9.r, -1.0f, 1.0f);
+        const auto eu_z = decode_uniform_range(g, t9.g, -1.0f, 1.0f);
+        const auto ev_x = decode_uniform_range(g, t9.b, -1.0f, 1.0f);
+        const auto ev_z = decode_uniform_range(g, t9.a, -1.0f, 1.0f);
+        const auto du = make_math_binary(
+            g, node_type::add_float,
+            make_math_binary(g, node_type::multiply_float, *sep_x, eu_x),
+            make_math_binary(g, node_type::multiply_float, *sep_z, eu_z));
+        const auto dv = make_math_binary(
+            g, node_type::add_float,
+            make_math_binary(g, node_type::multiply_float, *sep_x, ev_x),
+            make_math_binary(g, node_type::multiply_float, *sep_z, ev_z));
+        const auto u_tex = make_math_add_const(g, make_math_binary(g, node_type::multiply_float, du, u_half_inv_ext), 0.5f);
+        const auto v_tex = make_math_add_const(g, make_math_binary(g, node_type::multiply_float, dv, u_half_inv_ext), 0.5f);
+        const auto cuv = g.add_node(node_type::combine_xyz, "BisqueCrownUVU");
+        check(g.connect(u_tex, cuv, "X") && g.connect(v_tex, cuv, "Y") &&
+                  g.set_input(cuv, "Z", SocketValue::floating(0.0f)),
+              "bisque_crown_uv_u");
+        const auto y_gate = make_map_range(
+            g, make_math_binary(g, node_type::subtract_float, *sep_y, u_cy_min), 0.0f, 0.025f, 0.0f, 1.0f);
+        const auto am = sample_craft_data_map(g, {cuv, "Vector"}, p.fracture_attr_map_image_id, "FractureAttrBisqueU");
+        const auto in_roi = make_math_binary(
+            g, node_type::multiply_float, make_map_range(g, am.a, 0.12f, 0.38f, 0.0f, 1.0f), y_gate);
+        const auto d2d_m = make_map_range(g, am.r, 0.0f, 1.0f, -0.012f, 0.012f, false, "LINEAR");
+        const auto foot_band = make_math_binary(
+            g, node_type::multiply_float, make_map_range(g, d2d_m, -0.0078f, -0.0002f, 0.0f, 1.0f), in_roi);
+        const auto concave_clay = make_math_binary(
+            g, node_type::multiply_float, make_map_range(g, am.g, 0.18f, 0.47f, 1.0f, 0.0f), foot_band);
+
+        const auto rim_grit_n = make_noise(g, obj_p, 260.0f, 5.0f, 0.78f);
+        const auto rim_grit_w = make_math_binary(
+            g, node_type::multiply_float,
+            make_math_binary(g, node_type::multiply_float, foot_band,
+                             make_map_range(g, rim_grit_n, 0.25f, 0.72f, 1.0f, 0.0f)),
+            t6.g);
+        col = make_mix_color_const_b(g, rim_grit_w, col, {0.20f, 0.145f, 0.095f});
+        h_bisque = make_math_binary(
+            g, node_type::add_float, h_bisque,
+            make_math_binary(g, node_type::multiply_float,
+                             make_math_binary(g, node_type::multiply_float, foot_band, rim_grit_n), t6.b));
+
+        const auto wisp_n = make_noise(g, obj_p, 68.0f, 4.0f, 0.62f, 0.25f);
+        const auto narrow_foot = make_math_binary(
+            g, node_type::multiply_float, make_map_range(g, d2d_m, -0.0052f, -0.0002f, 0.0f, 1.0f), in_roi);
+        const auto wisp_m = make_math_binary(
+            g, node_type::multiply_float,
+            make_math_binary(g, node_type::multiply_float, narrow_foot,
+                             make_map_range(g, wisp_n, 0.46f, 0.74f, 0.0f, 1.0f)),
+            t6.a);
+        col = make_mix_color_const_b(g, make_math_scale(g, wisp_m, 0.68f), col, {0.48f, 0.29f, 0.075f});
+        rough = make_mix_float(g, wisp_m, rough, make_map_range(g, wisp_n, 0.45f, 0.85f, 0.62f, 0.44f));
+        bisque_coat_w = make_math_scale(g, wisp_m, 0.30f);
+
+        const auto pocket = make_clamp01(
+            g, make_math_binary(g, node_type::add_float,
+                                make_math_scale(g, concave_clay, 0.95f), make_math_scale(g, foot_band, 0.42f)));
+        const auto clay_dep = make_math_binary(
+            g, node_type::multiply_float,
+            make_math_binary(g, node_type::multiply_float, pocket,
+                             make_math_add_const(g, make_math_scale(g, broad_clay, 0.55f), 0.45f)),
+            t7.r);
+        col = make_mix_color_const_b(g, clay_dep, col, {0.21f, 0.165f, 0.118f});
+
+        const auto exp_m = make_math_binary(
+            g, node_type::multiply_float,
+            make_math_binary(g, node_type::multiply_float, in_roi,
+                             make_math_add_const(g, make_math_scale(g, broad_clay, 0.60f), 0.40f)),
+            t7.g);
+        col = make_mix_color_const_b(g, exp_m, col, {0.35f, 0.285f, 0.205f});
+    }
+
+    if (p.weather_env_map_image_id != 0u || p.weather_wear_map_image_id != 0u) {
+        ensure_sep();
+        const auto t7 = sample_uniform_texel(g, uid, 7u);
+        const auto t8 = sample_uniform_texel(g, uid, 8u);
+        const auto u_w_exp = decode_uniform_range(g, t7.b, 0.0f, 2.0f);
+        const auto u_w_runoff = decode_uniform_range(g, t7.a, 0.0f, 2.0f);
+        const auto u_w_dep = decode_uniform_range(g, t8.r, 0.0f, 2.0f);
+        const auto u_half_inv_rm = decode_uniform_range(g, t8.a, 0.0f, 8.0f);
+        const auto w_uv = build_hat_meridian_disk_uv_dyn_cm(g, *sep_x, *sep_y, *sep_z, u_half_inv_rm);
+        const auto stain_n = make_noise(g, obj_p, 28.0f, 4.0f, 0.62f, 0.22f);
+
+        std::optional<SampledDataRgba> env_s;
+        std::optional<SampledDataRgba> wear_s;
+        if (p.weather_env_map_image_id != 0u) {
+            env_s = sample_craft_data_map(g, w_uv, p.weather_env_map_image_id, "WeatherEnvBisqueU");
+        }
+        if (p.weather_wear_map_image_id != 0u) {
+            wear_s = sample_craft_data_map(g, w_uv, p.weather_wear_map_image_id, "WeatherWearBisqueU");
+        }
+
+        OutputRef old_gate = env_s
+            ? make_map_range(g, env_s->a, 0.0f, 1.0f, 1.0f, 0.06f)
+            : make_map_range(g, broad_clay, 0.0f, 1.0f, 1.0f, 1.0f, true, "LINEAR");
+
+        if (env_s) {
+            const auto aged_base = make_math_add_const(g, make_math_scale(g, env_s->r, 0.55f), 0.45f);
+            const auto aged_w = make_clamp01(
+                g, make_math_binary(
+                       g, node_type::multiply_float,
+                       make_math_binary(g, node_type::multiply_float,
+                                        make_math_binary(g, node_type::multiply_float, aged_base, old_gate),
+                                        make_map_range(g, stain_n, 0.20f, 0.80f, 0.55f, 1.15f)),
+                       u_w_exp));
+            col = make_mix_color_const_b(g, aged_w, col, {0.36f, 0.285f, 0.195f});
+
+            const auto wick_raw = make_clamp01(
+                g, make_math_binary(g, node_type::add_float,
+                                    make_math_scale(g, env_s->g, 0.92f), make_math_scale(g, env_s->b, 0.85f)));
+            const auto wick_m = make_clamp01(
+                g, make_math_binary(
+                       g, node_type::multiply_float,
+                       make_math_binary(g, node_type::multiply_float,
+                                        make_math_binary(g, node_type::multiply_float, wick_raw, old_gate),
+                                        make_map_range(g, stain_n, 0.18f, 0.82f, 0.58f, 1.18f)),
+                       u_w_runoff));
+            col = make_mix_color_const_b(g, wick_m, col, {0.22f, 0.145f, 0.068f});
+        }
+        if (wear_s) {
+            const auto c_dep = make_clamp01(
+                g, make_math_binary(g, node_type::multiply_float,
+                                    make_math_binary(g, node_type::multiply_float, wear_s->b, old_gate),
+                                    u_w_dep));
+            col = make_mix_color_const_b(g, c_dep, col, {0.18f, 0.138f, 0.092f});
+        }
+        if (env_s) {
+            const auto fresh_w = make_map_range(g, env_s->a, 0.25f, 0.85f, 0.0f, 0.52f);
+            col = make_mix_color_const_b(g, fresh_w, col, {0.88f, 0.79f, 0.65f});
+        }
+    }
+
+    const auto bisque_normal = make_bump_dyn_cm(g, h_bisque, t5.a, u_gb_dist);
+    const auto bsdf = g.add_node(node_type::principled_bsdf, "BisquePrincipledU");
+    check(g.connect(col, bsdf, "BaseColor") &&
+              g.set_input(bsdf, "Metallic", SocketValue::floating(0.0f)) &&
+              g.connect(rough, bsdf, "Roughness") &&
+              g.set_input(bsdf, "DiffuseRoughness", SocketValue::floating(1.0f)) &&
+              g.set_input(bsdf, "SubsurfaceWeight", SocketValue::floating(0.0f)) &&
+              g.connect(u_ior, bsdf, "IOR") &&
+              g.connect(t2.a, bsdf, "SpecularIORLevel") &&
+              g.connect(bisque_coat_w, bsdf, "CoatWeight") &&
+              g.set_input(bsdf, "CoatRoughness", SocketValue::floating(0.28f)) &&
+              g.set_input(bsdf, "CoatIOR", SocketValue::floating(1.54f)) &&
+              g.set_input(bsdf, "SheenWeight", SocketValue::floating(0.0f)) &&
+              g.connect(bisque_normal, bsdf, "Normal"),
+          "bisque_principled_u");
+
+    g.set_root(ShaderDomain::surface, OutputRef{bsdf, "Closure"});
+    return g;
+}
+
+[[nodiscard]] ShaderGraph build_repair_paint_graph_uniform(const CeramicMaterialParams &p) {
+    ShaderGraph g;
+    const std::uint64_t uid = p.uniform_image_id;
+
+    const auto obj_attr = g.add_node(node_type::attribute, "HFObjectP");
+    check(g.set_property(obj_attr, "Attribute", SocketValue::string("hf:object_p")), "paint_obj_p_u");
+    const OutputRef obj_p{obj_attr, "Vector"};
+
+    const auto t0 = sample_uniform_texel(g, uid, 0u);
+    const auto t1 = sample_uniform_texel(g, uid, 1u);
+    const auto t2 = sample_uniform_texel(g, uid, 2u);
+    const auto t3 = sample_uniform_texel(g, uid, 3u);
+
+    const auto geom = g.add_node(node_type::geometry, "PaintGeomU");
+    const auto p2v = g.add_node(node_type::point_to_vector, "PaintP2VU");
+    check(g.connect({geom, "Position"}, p2v, "Point"), "paint_p2v_u");
+    auto dot_axis = [&](Vec3f axis, const char *lbl) -> OutputRef {
+        const auto dn = g.add_node(node_type::vector_math, lbl);
+        check(g.set_property(dn, "Operation", SocketValue::string("DOT_PRODUCT")) &&
+                  g.connect({p2v, "Vector"}, dn, "A") &&
+                  g.set_input(dn, "B", SocketValue::vector(axis)),
+              lbl);
+        return {dn, "Value"};
+    };
+    const auto wp_x = dot_axis({1.0f, 0.0f, 0.0f}, "PaintWPXU");
+    const auto wp_y = dot_axis({0.0f, 1.0f, 0.0f}, "PaintWPYU");
+    const auto wp_z = dot_axis({0.0f, 0.0f, 1.0f}, "PaintWPZU");
+    const auto zp_off = make_map_range(g, wp_z, 0.22f, 0.62f, 0.0f, 0.40f, true, "LINEAR");
+    const auto rad_comb = g.add_node(node_type::combine_xyz, "PaintRadVecU");
+    check(g.connect(wp_x, rad_comb, "X") && g.connect(wp_y, rad_comb, "Y") && g.connect(zp_off, rad_comb, "Z"),
+          "paint_rad_vec_u");
+    const auto rad_norm = g.add_node(node_type::vector_math, "PaintRadNormU");
+    check(g.set_property(rad_norm, "Operation", SocketValue::string("NORMALIZE")) &&
+              g.connect({rad_comb, "Vector"}, rad_norm, "A"),
+          "paint_rad_norm_u");
+    const auto n2v = g.add_node(node_type::normal_to_vector, "PaintN2VU");
+    const auto dot_out = g.add_node(node_type::vector_math, "PaintOutDotU");
+    check(g.connect({geom, "GeometricNormal"}, n2v, "Normal") &&
+              g.set_property(dot_out, "Operation", SocketValue::string("DOT_PRODUCT")) &&
+              g.connect({n2v, "Vector"}, dot_out, "A") &&
+              g.connect({rad_norm, "Vector"}, dot_out, "B"),
+          "paint_out_dot_u");
+    const auto underside_m = make_map_range(g, {dot_out, "Value"}, 0.12f, -0.25f, 0.0f, 1.0f);
+
+    const auto brush_map = g.add_node(node_type::mapping, "PaintBrushMapU");
+    check(g.connect(obj_p, brush_map, "Vector") &&
+              g.set_input(brush_map, "Rotation", SocketValue::vector({0.0f, 0.0f, -0.45f})) &&
+              g.set_input(brush_map, "Scale", SocketValue::vector({0.28f, 3.6f, 0.45f})),
+          "paint_brush_map_u");
+    const auto brush_streak = make_noise(g, {brush_map, "Vector"}, 36.0f, 4.0f, 0.58f, 0.12f);
+    const auto brush_fine = make_noise(g, {brush_map, "Vector"}, 115.0f, 3.0f, 0.65f);
+    const auto paint_age_n = make_noise(g, obj_p, 22.0f, 4.0f, 0.60f, 0.18f);
+
+    auto col = make_dyn_mix_color(
+        g, make_map_range(g, brush_streak, 0.25f, 0.78f, 0.0f, 0.55f),
+        t0.color, t1.color);
+
+    const auto scratch_map = g.add_node(node_type::mapping, "PaintScratchMapU");
+    check(g.connect(obj_p, scratch_map, "Vector") &&
+              g.set_input(scratch_map, "Rotation", SocketValue::vector({0.0f, 0.0f, 0.32f})) &&
+              g.set_input(scratch_map, "Scale", SocketValue::vector({0.35f, 4.2f, 0.55f})),
+          "paint_scratch_map_u");
+    const auto scratch_n = make_noise(g, {scratch_map, "Vector"}, 58.0f, 3.0f, 0.62f);
+    const auto scratch_m = make_math_binary(
+        g, node_type::multiply_float,
+        make_map_range(g, scratch_n, 0.68f, 0.86f, 0.0f, 1.0f), t3.g);
+    col = make_dyn_mix_color(g, make_math_scale(g, scratch_m, 0.52f), col, t2.color);
+
+    const auto prox_attr = g.add_node(node_type::attribute, "HFPhaseProx");
+    check(g.set_property(prox_attr, "Attribute", SocketValue::string("hf:phase_proximity")), "paint_prox_u");
+    const auto edge_grime = make_math_binary(
+        g, node_type::multiply_float,
+        make_map_range(g, {prox_attr, "Fac"}, 0.0002f, 0.0045f, 1.0f, 0.0f), t3.b);
+    col = make_mix_color_const_b(g, edge_grime, col, {0.16f, 0.11f, 0.048f});
+    col = make_dyn_mix_color(g, underside_m, col, t2.color);
+
+    const auto r_fac = make_map_range(
+        g, make_math_binary(g, node_type::add_float,
+                            make_math_scale(g, paint_age_n, 0.65f),
+                            make_math_scale(g, scratch_m, 0.55f)),
+        0.0f, 1.0f, 0.0f, 1.0f);
+    auto rough = make_dyn_lerp_float(g, r_fac, t0.a, t1.a);
+    rough = make_mix_float(g, underside_m, rough, make_map_range(g, underside_m, 0.0f, 1.0f, 0.86f, 0.90f));
+    const auto coat_w = make_math_binary(
+        g, node_type::multiply_float,
+        make_map_range(g, underside_m, 0.0f, 1.0f, 1.0f, 0.0f), t2.a);
+
+    const auto h_top = make_math_binary(
+        g, node_type::add_float,
+        make_math_scale(g, brush_streak, 0.62f),
+        make_math_binary(g, node_type::subtract_float,
+                         make_math_scale(g, brush_fine, 0.38f),
+                         make_math_scale(g, scratch_m, 0.45f)));
+    const auto h_paint = make_mix_float(g, underside_m, h_top, make_math_scale(g, paint_age_n, 0.35f));
+    const auto paint_normal = g.add_node(node_type::bump, "PaintBumpU");
+    check(g.connect(h_paint, paint_normal, "Height") &&
+              g.connect(t3.a, paint_normal, "Strength") &&
+              g.set_input(paint_normal, "Distance", SocketValue::floating(0.0018f)) &&
+              g.set_input(paint_normal, "FilterWidth", SocketValue::floating(0.1f)),
+          "paint_bump_u");
+
+    const auto bsdf = g.add_node(node_type::principled_bsdf, "RepairPaintPrincipledU");
+    check(g.connect(col, bsdf, "BaseColor") &&
+              g.set_input(bsdf, "Metallic", SocketValue::floating(0.0f)) &&
+              g.connect(rough, bsdf, "Roughness") &&
+              g.set_input(bsdf, "DiffuseRoughness", SocketValue::floating(0.65f)) &&
+              g.set_input(bsdf, "SubsurfaceWeight", SocketValue::floating(0.0f)) &&
+              g.set_input(bsdf, "IOR", SocketValue::floating(1.48f)) &&
+              g.set_input(bsdf, "SpecularIORLevel", SocketValue::floating(0.32f)) &&
+              g.connect(coat_w, bsdf, "CoatWeight") &&
+              g.connect(t3.r, bsdf, "CoatRoughness") &&
+              g.set_input(bsdf, "CoatIOR", SocketValue::floating(1.48f)) &&
+              g.connect({paint_normal, "Normal"}, bsdf, "Normal"),
+          "repair_paint_bsdf_u");
+
+    g.set_root(ShaderDomain::surface, OutputRef{bsdf, "Closure"});
+    return g;
+}
+
 } // namespace
+
+MaterialUniformStrip pack_ceramic_material_uniforms(const CeramicMaterialParams &p) {
+    MaterialUniformStrip s;
+    if (p.archetype == "MAT_REPAIR_PAINT") {
+        s.set_rgb_a(0u, p.base_color, pack_u01(std::clamp(p.roughness - 0.08f, 0.26f, 0.72f)));
+        s.set_rgb_a(1u, p.secondary_color, pack_u01(std::clamp(p.roughness + 0.16f, 0.42f, 0.88f)));
+        s.set_rgb_a(2u, p.paint_underside_color, pack_u01(std::clamp(p.coat_weight, 0.0f, 0.35f)));
+        s.set_texel(3u,
+            pack_u01(std::clamp(p.coat_roughness, 0.18f, 0.48f)),
+            pack_u01(std::clamp(p.paint_scratch_strength, 0.0f, 1.0f)),
+            pack_u01(std::clamp(p.paint_edge_wear * 0.45f, 0.0f, 0.55f)),
+            pack_u01(std::clamp(p.paint_brush_strength, 0.10f, 0.45f)));
+        return s;
+    }
+    // MAT_STONEWARE_BISQUE
+    const Vec3f sand_dark{
+        p.secondary_color.x * 0.78f,
+        p.secondary_color.y * 0.74f,
+        p.secondary_color.z * 0.68f};
+    s.set_rgb_a(0u, p.base_color, pack_u01(std::clamp(p.roughness - 0.02f, 0.92f, 0.98f)));
+    s.set_rgb_a(1u, p.secondary_color, pack_u01(std::clamp(p.roughness + 0.02f, 0.95f, 0.995f)));
+    s.set_rgb_a(2u, sand_dark, pack_u01(std::clamp(p.specular_ior_level, 0.02f, 0.06f)));
+    s.set_rgb_a(3u, p.edge_patina_color, pack_u01(std::clamp(p.edge_patina_strength, 0.0f, 0.50f)));
+    s.set_texel(4u,
+        pack_range(std::max(p.grain_scale, 130.0f), 0.0f, 1024.0f),
+        pack_range(std::max(p.speckle_scale, 52.0f), 0.0f, 1024.0f),
+        pack_range(std::max(p.speckle_scale * 1.9f, 105.0f), 0.0f, 1024.0f),
+        pack_range(p.ior, 0.0f, 4.0f));
+    const float ep_w = std::max(p.edge_patina_width, 0.007f);
+    s.set_texel(5u,
+        pack_u01(std::clamp(p.speckle_strength * 1.35f, 0.0f, 0.82f)),
+        pack_u01(std::clamp(p.speckle_strength * 0.95f, 0.0f, 0.65f)),
+        pack_range(1.0f / ep_w, 0.0f, 256.0f),
+        pack_u01(std::clamp(p.grain_bump_strength * 1.35f, 0.26f, 0.52f)));
+    s.set_texel(6u,
+        pack_range(std::max(p.grain_bump_distance, 0.0026f), 0.0f, 0.05f),
+        pack_u01(std::clamp(p.fracture_clay_boundary_grit * 0.48f, 0.0f, 0.55f)),
+        pack_u01(std::clamp(p.fracture_clay_boundary_grit * 0.45f, 0.0f, 0.55f)),
+        pack_u01(std::clamp(p.fracture_residual_thin_glaze, 0.0f, 1.0f)));
+    s.set_texel(7u,
+        pack_u01(std::clamp(p.fracture_deposition * 0.75f, 0.0f, 0.85f)),
+        pack_u01(std::clamp(p.fracture_exposure * 0.34f, 0.0f, 0.45f)),
+        pack_range(std::max(p.weather_exposure_strength, 0.0f) * 0.44f, 0.0f, 2.0f),
+        pack_range(std::max(p.weather_runoff_strength, 0.0f) * 0.72f, 0.0f, 2.0f));
+    const float c_ext = std::max(p.crown_map_extent_m, 0.01f);
+    const float w_rmax = std::max(p.weather_map_r_max_m, 0.25f);
+    s.set_texel(8u,
+        pack_range(std::max(p.weather_deposit_strength, 0.0f) * 0.70f, 0.0f, 2.0f),
+        pack_range(p.crown_map_y_min, -1.0f, 1.0f),
+        pack_range(0.5f / c_ext, 0.0f, 16.0f),
+        pack_range(0.5f / w_rmax, 0.0f, 8.0f));
+    s.set_texel(9u,
+        pack_range(p.crown_map_eu.x, -1.0f, 1.0f),
+        pack_range(p.crown_map_eu.z, -1.0f, 1.0f),
+        pack_range(p.crown_map_ev.x, -1.0f, 1.0f),
+        pack_range(p.crown_map_ev.z, -1.0f, 1.0f));
+    return s;
+}
 
 ShaderGraph build_ceramic_material_graph(const CeramicMaterialParams &params) {
     if (params.archetype == "MAT_REPAIR_PAINT") {
-        return build_repair_paint_graph(params);
+        return params.uniform_image_id != 0u
+            ? build_repair_paint_graph_uniform(params)
+            : build_repair_paint_graph(params);
     }
     if (params.archetype == "MAT_CRACKLED_GLAZE" || params.coat_weight > 0.25f) {
         return build_crackled_glaze_graph(params);
@@ -1312,7 +1816,9 @@ ShaderGraph build_ceramic_material_graph(const CeramicMaterialParams &params) {
         g.set_root(ShaderDomain::surface, OutputRef{bsdf, "Closure"});
         return g;
     }
-    return build_stoneware_bisque_graph(params);
+    return params.uniform_image_id != 0u
+        ? build_stoneware_bisque_graph_uniform(params)
+        : build_stoneware_bisque_graph(params);
 }
 
 ShaderGraph build_grey_clay_graph(const CeramicMaterialParams &params) {
