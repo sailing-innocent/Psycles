@@ -1388,6 +1388,10 @@ struct LoadedHfScene {
                 const std::size_t n_poly_ops = (n_verts + 2u) / 3u;
                 const std::size_t total_data_ops = 2u + n_poly_ops;
                 const float lip_b = std::max(opt_float(od, "lip_bound", 1.0f), 1.0f);
+                // Keep RevolveProfile SDF in true physical meters for downstream Coat/Press/Chip ops,
+                // and enforce Lipschitz safety strictly via raymarch step relaxation!
+                pt.step_relaxation = std::min(pt.step_relaxation, 0.85f / lip_b);
+                pt.max_steps = std::max(pt.max_steps, 512u);
 
                 PhaseTreeOpDesc hdr0{};
                 hdr0.op_code = static_cast<std::uint32_t>(PhaseTreeOpCode::sculpt_revolve_profile);
