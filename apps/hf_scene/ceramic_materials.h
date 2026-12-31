@@ -88,7 +88,8 @@ struct CeramicMaterialParams {
     //   weather_wear_map: R=grip_polish, G=grip_rub_through, B=crevice_deposit, A=glaze_mottle
     std::uint64_t weather_env_map_image_id{0u};
     std::uint64_t weather_wear_map_image_id{0u};
-    std::string weather_uv_mode{"meridian_disk"}; // "meridian_disk" | "revolve_parametric"
+    std::string weather_uv_mode{"meridian_disk"}; // "meridian_disk" | "revolve_parametric" | "mesh_uv"
+    bool use_mesh_attrs{false};                   // Spike 7 P1: read hf_mesh_groove & UVMap on TriangleMesh
     float weather_map_r_max_m{0.60f};
     float weather_exposure_strength{0.0f};
     float weather_runoff_strength{0.0f};
@@ -101,6 +102,8 @@ struct CeramicMaterialParams {
     float paint_brush_strength{0.28f};
     float paint_scratch_strength{0.35f};
     float paint_edge_wear{0.40f};
+    // Spike 7: Optional emission strength for kiln embers & calibration materials
+    float emission_strength{0.0f};
 
     // Spike 2C: Optional runtime material uniform strip (0 -> exact legacy constant path).
     std::uint64_t uniform_image_id{0u};
@@ -129,6 +132,10 @@ struct CeramicMaterialParams {
 // Exact un-antialiased diagnostic emission shader encoding (phase_id, phase_proximity, inner_phase_id).
 [[nodiscard]] scene::ShaderGraph build_phase_diagnostic_graph(bool is_phasetree);
 
+// Exact un-antialiased diagnostic emission shader for P1 TriangleMesh hero/prop objects.
+// Emits (phase_id_from_attr, 0.0, object_tag) so P0 vs P1 silhouette XOR & per-phase masks align cleanly.
+[[nodiscard]] scene::ShaderGraph build_mesh_phase_diagnostic_graph(float object_tag);
+
 // Exact un-antialiased diagnostic emission shader encoding (sculpt_depth_m, glaze_thickness_m, phase_id).
 [[nodiscard]] scene::ShaderGraph build_sculpt_diagnostic_graph(bool is_phasetree);
 
@@ -137,5 +144,10 @@ struct CeramicMaterialParams {
 
 // Constant warm gallery world background dome shader.
 [[nodiscard]] scene::ShaderGraph build_world_dome_graph(Vec3f color, float strength);
+
+// Physical sky vertical gradient + directional sun-glow world shader (Spike 7 morning/dusk/night).
+[[nodiscard]] scene::ShaderGraph build_sky_gradient_world_graph(
+    Vec3f horizon_col, Vec3f zenith_col, Vec3f ground_col,
+    Vec3f sun_dir_zup, Vec3f sun_glow_col, float strength);
 
 } // namespace psycles::apps::hf

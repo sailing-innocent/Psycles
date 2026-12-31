@@ -892,6 +892,8 @@ struct LoadedHfScene {
         p.coat_weight = opt_float(mv, "coat_weight", p.coat_weight);
         p.coat_roughness = opt_float(mv, "coat_roughness", p.coat_roughness);
         p.coat_ior = opt_float(mv, "coat_ior", p.coat_ior);
+        p.emission_strength = opt_float(mv, "emission_strength", p.emission_strength);
+        p.use_mesh_attrs = opt_bool(mv, "use_mesh_attrs", p.use_mesh_attrs);
         if (yyjson_val *craft = yyjson_obj_get(mv, "craft"); craft && yyjson_is_obj(craft)) {
             p.grain_scale = opt_float(craft, "grain_scale", p.grain_scale);
             p.grain_bump_strength = opt_float(craft, "grain_bump_strength", p.grain_bump_strength);
@@ -1058,7 +1060,12 @@ struct LoadedHfScene {
             auto mp = mat_params.at(mname);
             auto a6 = aged06_params.at(mname);
             const bool is_g06_07 = (mp.archetype == "MAT_AGED_GLAZE_06" || mp.archetype == "MAT_GOLDEN_GLAZE_07");
-            if (use_material_uniforms && mode == "beauty") {
+            const bool is_workshop_arch =
+                (mp.archetype == "MAT_AGED_WOOD" || mp.archetype == "MAT_LIME_PLASTER" ||
+                 mp.archetype == "MAT_KILN_BRICK" || mp.archetype == "MAT_BLUE_TILE" ||
+                 mp.archetype == "MAT_LEAF_GOLD" || mp.archetype == "MAT_BAMBOO" ||
+                 mp.archetype == "MAT_EMISSIVE_EMBER" || mp.archetype == "MAT_CALIBRATION");
+            if (use_material_uniforms && mode == "beauty" && !is_workshop_arch) {
                 if (is_g06_07) {
                     const ImageId uid{next_id++};
                     out.beauty_scene.images.emplace(
@@ -1109,13 +1116,27 @@ struct LoadedHfScene {
         ensure_material("grey_clay_override");
     }
 
-    // Environment & World dome
+    // Environment & World dome (supports constant studio dome OR physical sky gradient + sun glow)
     yyjson_val *env = req_obj(root, "environment", "root");
-    const Vec3f dome_col = req_vec3(env, "dome_color_linear", "environment");
-    const float dome_str = req_float(env, "dome_strength", "environment");
+    const Vec3f dome_col = opt_vec3(env, "dome_color_linear", {0.5f, 0.5f, 0.5f});
+    const float dome_str = opt_float(env, "dome_strength", 1.0f);
     const MaterialId world_mat_id{next_id++};
-    out.beauty_scene.materials.emplace(
-        world_mat_id, MaterialDesc{.name = "studio_world_dome", .shader = build_world_dome_graph(dome_col, dome_str)});
+    if (yyjson_obj_get(env, "horizon_color_linear") && yyjson_obj_get(env, "zenith_color_linear")) {
+        const Vec3f hor_c = req_vec3(env, "horizon_color_linear", "environment");
+        const Vec3f zen_c = req_vec3(env, "zenith_color_linear", "environment");
+        const Vec3f grd_c = opt_vec3(env, "ground_color_linear", {0.06f, 0.055f, 0.05f});
+        const Vec3f sun_d_yup = opt_vec3(env, "sun_glow_dir", {0.0f, 0.0f, 0.0f});
+        const Vec3f sun_c = opt_vec3(env, "sun_glow_color", {0.0f, 0.0f, 0.0f});
+        out.beauty_scene.materials.emplace(
+            world_mat_id,
+            MaterialDesc{
+                .name = "workshop_sky_gradient",
+                .shader = build_sky_gradient_world_graph(
+                    hor_c, zen_c, grd_c, yup_to_zup(sun_d_yup), sun_c, dome_str)});
+    } else {
+        out.beauty_scene.materials.emplace(
+            world_mat_id, MaterialDesc{.name = "studio_world_dome", .shader = build_world_dome_graph(dome_col, dome_str)});
+    }
     out.beauty_scene.world_shader = world_mat_id;
     out.beauty_scene.world_sampling = WorldSampling::automatic;
     out.beauty_scene.revision = 1u;
@@ -1174,8 +1195,37 @@ struct LoadedHfScene {
         out.groove_diag_scene.instances.emplace(floor_iid, InstanceDesc{.name = "studio_floor", .geometry = floor_gid});
     }
 
-    // Parse objects (PhaseTree)
+    // Parse objects (PhaseTree AND compact binary `.hfmesh` triangle meshes for Spike 7 P0/P1!)
     const Mat4f m_y2z = make_yup_to_zup_mat4();
+    std::map<std::string, std::string> p1_mesh_mat_clones;
+    auto ensure_material_for_hfmesh = [&](const std::string &mname, bool p1_mesh_uv) -> MaterialId {
+        if (!p1_mesh_uv) {
+            return ensure_material(mname);
+        }
+        const std::string key = mname + "__p1mesh";
+        if (auto it = p1_mesh_mat_clones.find(key); it != p1_mesh_mat_clones.end()) {
+            return ensure_material(it->second);
+        }
+        auto mit = mat_params.find(mname);
+        if (mit == mat_params.end()) {
+            throw std::runtime_error{"Scene IR hfmesh references unknown material: " + mname};
+        }
+        auto mp = mit->second;
+        auto a6 = aged06_params.at(mname);
+        mp.name = key;
+        mp.use_mesh_attrs = true;
+        if (mp.weather_uv_mode == "revolve_parametric") {
+            mp.weather_uv_mode = "mesh_uv";
+        }
+        a6.name = key;
+        const MaterialId mid{next_id++};
+        mat_params.emplace(key, mp);
+        aged06_params.emplace(key, a6);
+        mat_ids.emplace(key, mid);
+        p1_mesh_mat_clones.emplace(key, key);
+        return ensure_material(key);
+    };
+
     yyjson_val *objs = req_arr(root, "objects", "root");
     if (yyjson_arr_size(objs) == 0u) {
         throw std::runtime_error{"Scene IR 'objects' array must not be empty"};
@@ -1184,6 +1234,156 @@ struct LoadedHfScene {
     while (yyjson_val *ov = yyjson_arr_iter_next(&obj_it)) {
         const std::string name = req_str(ov, "name", "object");
         const std::string kind = req_str(ov, "kind", "object");
+        if (kind == "hfmesh") {
+            const std::string raw_mp = req_str(ov, "mesh_path", name);
+            fs::path mesh_p{raw_mp};
+            if (mesh_p.is_relative()) {
+                mesh_p = path.parent_path() / mesh_p;
+            }
+            std::ifstream mfs{mesh_p, std::ios::binary | std::ios::ate};
+            if (!mfs) {
+                throw std::runtime_error{name + ": failed to open .hfmesh: " + mesh_p.string()};
+            }
+            const auto fsz = static_cast<std::size_t>(mfs.tellg());
+            if (fsz < 16u) {
+                throw std::runtime_error{name + ": .hfmesh too small: " + mesh_p.string()};
+            }
+            std::vector<std::uint8_t> raw(fsz);
+            mfs.seekg(0);
+            mfs.read(reinterpret_cast<char *>(raw.data()), static_cast<std::streamsize>(fsz));
+            if (raw[0] != 'H' || raw[1] != 'F' || raw[2] != 'M' || raw[3] != 'S') {
+                throw std::runtime_error{name + ": bad HFMS magic in " + mesh_p.string()};
+            }
+            std::uint32_t ver = 0u, nv = 0u, ni = 0u;
+            std::memcpy(&ver, raw.data() + 4u, 4u);
+            std::memcpy(&nv, raw.data() + 8u, 4u);
+            std::memcpy(&ni, raw.data() + 12u, 4u);
+            if (ver != 1u || nv == 0u || ni < 3u) {
+                throw std::runtime_error{name + ": invalid HFMS v1 counts in " + mesh_p.string()};
+            }
+            const std::size_t off_pos = 16u;
+            const std::size_t off_nor = off_pos + static_cast<std::size_t>(nv) * 12u;
+            const std::size_t off_uv = off_nor + static_cast<std::size_t>(nv) * 12u;
+            const std::size_t off_aux = off_uv + static_cast<std::size_t>(nv) * 8u;
+            const std::size_t off_bn = off_aux + static_cast<std::size_t>(nv) * 16u;
+            const std::size_t off_idx = off_bn + static_cast<std::size_t>(nv) * 16u;
+            const std::size_t need_sz = off_idx + static_cast<std::size_t>(ni) * 4u;
+            if (fsz < need_sz) {
+                throw std::runtime_error{name + ": truncated .hfmesh: " + mesh_p.string()};
+            }
+
+            const float *f_pos = reinterpret_cast<const float *>(raw.data() + off_pos);
+            const float *f_nor = reinterpret_cast<const float *>(raw.data() + off_nor);
+            const float *f_uv = reinterpret_cast<const float *>(raw.data() + off_uv);
+            const float *f_aux = reinterpret_cast<const float *>(raw.data() + off_aux);
+            const std::int32_t *i_idx = reinterpret_cast<const std::int32_t *>(raw.data() + off_idx);
+
+            yyjson_val *xf = req_obj(ov, "transform", name);
+            const Vec3f pos = opt_vec3(xf, "pos", {0.0f, 0.0f, 0.0f});
+            const Vec3f rot = opt_vec3(xf, "rot_deg", {0.0f, 0.0f, 0.0f});
+            const Vec3f scl = opt_vec3(xf, "scale", {1.0f, 1.0f, 1.0f});
+            const bool p1_mesh_uv = opt_bool(ov, "p1_mesh_uv", false);
+            const bool is_hero_diag = opt_bool(ov, "hero_diag", false);
+            const float diag_obj_tag = opt_float(ov, "diag_object_id", is_hero_diag ? 1.0f : -1.0f);
+            const bool cast_shadow = opt_bool(ov, "cast_shadow", true);
+
+            yyjson_val *ph_mats = req_arr(ov, "phase_materials", name);
+            std::vector<std::string> phase_mat_names;
+            yyjson_arr_iter pm_it = yyjson_arr_iter_with(ph_mats);
+            while (yyjson_val *pm = yyjson_arr_iter_next(&pm_it)) {
+                phase_mat_names.emplace_back(yyjson_get_str(pm));
+            }
+            if (phase_mat_names.empty()) {
+                throw std::runtime_error{name + ": phase_materials must not be empty"};
+            }
+
+            TriangleMeshDesc tm{};
+            tm.name = name;
+            tm.positions.resize(nv);
+            tm.normals.domain = MeshAttributeDomain::point;
+            tm.normals.values.resize(nv);
+            tm.uv.domain = MeshAttributeDomain::point;
+            tm.uv.values.resize(nv);
+            auto &grv_attr = tm.float_attributes["hf_mesh_groove"];
+            grv_attr.domain = MeshAttributeDomain::point;
+            grv_attr.values.resize(nv);
+            auto &ph_attr = tm.float_attributes["hf_mesh_phase"];
+            ph_attr.domain = MeshAttributeDomain::point;
+            ph_attr.values.resize(nv);
+
+            std::vector<std::uint32_t> v_phase(nv, 0u);
+            std::array<bool, phasetree_max_phases> used_ph{};
+            for (std::uint32_t i = 0u; i < nv; ++i) {
+                tm.positions[i] = {f_pos[i * 3u], f_pos[i * 3u + 1u], f_pos[i * 3u + 2u]};
+                tm.normals.values[i] = norm3({f_nor[i * 3u], f_nor[i * 3u + 1u], f_nor[i * 3u + 2u]});
+                tm.uv.values[i] = {f_uv[i * 2u], f_uv[i * 2u + 1u]};
+                const auto ph = static_cast<std::uint32_t>(
+                    std::clamp(static_cast<int>(std::lround(f_aux[i * 4u] * 7.0f)), 0, 7));
+                v_phase[i] = ph;
+                used_ph[ph] = true;
+                grv_attr.values[i] = f_aux[i * 4u + 1u] / 40.0f;
+                ph_attr.values[i] = static_cast<float>(ph);
+            }
+            const std::uint32_t nt = ni / 3u;
+            tm.triangles.resize(nt);
+            tm.triangle_material_slots.resize(nt);
+            tm.triangle_smooth.assign(nt, 1u);
+            tm.authoritative_vertex_normals = true;
+
+            const std::uint32_t n_slots = static_cast<std::uint32_t>(
+                std::min<std::size_t>(phase_mat_names.size(), phasetree_max_phases));
+            tm.material_slots.resize(n_slots);
+            for (std::uint32_t pi = 0u; pi < n_slots; ++pi) {
+                if (mode == "clay") {
+                    tm.material_slots[pi] = clay_mat_id;
+                } else {
+                    tm.material_slots[pi] = ensure_material_for_hfmesh(phase_mat_names[pi], p1_mesh_uv);
+                }
+            }
+            for (std::uint32_t ti = 0u; ti < nt; ++ti) {
+                const auto i0 = static_cast<std::uint32_t>(i_idx[ti * 3u]);
+                const auto i1 = static_cast<std::uint32_t>(i_idx[ti * 3u + 1u]);
+                const auto i2 = static_cast<std::uint32_t>(i_idx[ti * 3u + 2u]);
+                tm.triangles[ti] = {i0, i1, i2};
+                const auto ph = (i0 < nv) ? v_phase[i0] : 0u;
+                tm.triangle_material_slots[ti] = (ph < n_slots) ? ph : 0u;
+            }
+
+            const Mat4f world_xform = mul_mat4(m_y2z, make_hf_trs(pos, rot, scl));
+            const GeometryId gid{next_id++};
+            const InstanceId iid{next_id++};
+            std::uint32_t vis_mask = all_ray_visibility;
+            if (!cast_shadow) {
+                vis_mask &= ~visibility_bit(RayVisibility::shadow);
+            }
+
+            TriangleMeshDesc tm_diag = tm;
+            MaterialId diag_mid = diag_bg_mat;
+            if (is_hero_diag) {
+                diag_mid = MaterialId{next_id++};
+                out.phase_diag_scene.materials.emplace(
+                    diag_mid,
+                    MaterialDesc{.name = name + "_diag", .shader = build_mesh_phase_diagnostic_graph(diag_obj_tag)});
+            }
+            tm_diag.material_slots.assign(n_slots, diag_mid);
+
+            out.beauty_scene.geometries.emplace(gid, std::move(tm));
+            out.beauty_scene.instances.emplace(iid, InstanceDesc{
+                .name = name, .geometry = gid, .transform = world_xform, .visibility_mask = vis_mask});
+
+            out.phase_diag_scene.geometries.emplace(gid, tm_diag);
+            out.phase_diag_scene.instances.emplace(iid, InstanceDesc{
+                .name = name, .geometry = gid, .transform = world_xform});
+
+            tm_diag.material_slots.assign(n_slots, diag_bg_mat);
+            out.sculpt_diag_scene.geometries.emplace(gid, tm_diag);
+            out.sculpt_diag_scene.instances.emplace(iid, InstanceDesc{
+                .name = name, .geometry = gid, .transform = world_xform});
+            out.groove_diag_scene.geometries.emplace(gid, std::move(tm_diag));
+            out.groove_diag_scene.instances.emplace(iid, InstanceDesc{
+                .name = name, .geometry = gid, .transform = world_xform});
+            continue;
+        }
         if (kind != "phasetree") {
             throw std::runtime_error{"Unsupported object kind '" + kind + "' on '" + name + "'"};
         }
@@ -1723,6 +1923,21 @@ struct LoadedHfScene {
             ld.size_y = opt_float(lv, "size_v", ld.size);
             ld.spread = std::clamp(opt_float(lv, "spread_deg", 180.0f), 5.0f, 180.0f) * kDeg2Rad;
             ld.ellipse = opt_str(lv, "shape", "rect") == "disk";
+        } else if (ltype == "distant" || ltype == "sun") {
+            // `position` = distant source point or direction FROM sun, `target` = lit point
+            const Vec3f tgt_p = yup_to_zup(opt_vec3(lv, "target", {0.0f, 0.0f, 0.0f}));
+            ld.type = LightType::distant;
+            ld.transform = make_area_light_transform(pos_p, tgt_p);
+            ld.angle = std::clamp(opt_float(lv, "angle_deg", 1.5f), 0.1f, 30.0f) * kDeg2Rad;
+            ld.normalize = true;
+        } else if (ltype == "spot") {
+            const Vec3f tgt_p = yup_to_zup(opt_vec3(lv, "target", {0.0f, 0.0f, 0.0f}));
+            ld.type = LightType::spot;
+            ld.transform = make_area_light_transform(pos_p, tgt_p);
+            ld.size = opt_float(lv, "radius", 0.04f);
+            ld.spot_angle = std::clamp(opt_float(lv, "spot_angle_deg", 55.0f), 5.0f, 175.0f) * kDeg2Rad;
+            ld.spot_smooth = std::clamp(opt_float(lv, "spot_smooth", 0.35f), 0.0f, 1.0f);
+            ld.is_sphere = true;
         } else if (ltype == "point") {
             ld.type = LightType::point;
             Mat4f m{};

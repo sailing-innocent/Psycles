@@ -204,6 +204,24 @@ struct SampledDataRgba {
     return {uv, "Vector"};
 }
 
+[[nodiscard]] OutputRef build_mesh_uv_cm(ShaderGraph &g) {
+    const auto uvm = g.add_node(node_type::uv_map, "MeshUVMapCM");
+    const auto p2v = g.add_node(node_type::point_to_vector, "MeshUVP2VCM");
+    const auto v2c = g.add_node(node_type::vector_to_color, "MeshUVV2CCM");
+    const auto sep = g.add_node(node_type::separate_xyz, "MeshUVSepCM");
+    check(g.connect({uvm, "UV"}, p2v, "Point") &&
+              g.connect({p2v, "Vector"}, v2c, "Vector") &&
+              g.connect({v2c, "Color"}, sep, "Vector"),
+          "mesh_uv_sep_cm");
+    const auto v_clamped = make_map_range(g, {sep, "Y"}, 0.001f, 0.999f, 0.001f, 0.999f, true, "LINEAR");
+    const auto uv = g.add_node(node_type::combine_xyz, "MeshUVCombCM");
+    check(g.connect({sep, "X"}, uv, "X") &&
+              g.connect(v_clamped, uv, "Y") &&
+              g.set_input(uv, "Z", SocketValue::floating(0.0f)),
+          "mesh_uv_comb_cm");
+    return {uv, "Vector"};
+}
+
 [[nodiscard]] OutputRef build_geom_normal_z(ShaderGraph &g) {
     const auto geom = g.add_node(node_type::geometry, "GeomNode");
     const auto n2v = g.add_node(node_type::normal_to_vector, "GeomN2V");
@@ -415,7 +433,9 @@ struct SampledDataRgba {
           p.groove_pool_tau_rgb.z > 0.0f));
     if (use_groove_pool) {
         const auto gd_attr = g.add_node(node_type::attribute, "HFGrooveDepth");
-        check(g.set_property(gd_attr, "Attribute", SocketValue::string("hf:groove_depth")),
+        check(g.set_property(
+                  gd_attr, "Attribute",
+                  SocketValue::string(p.use_mesh_attrs ? "hf_mesh_groove" : "hf:groove_depth")),
               "glaze_groove_depth");
         const auto w_grv = make_map_range(
             g, {gd_attr, "Fac"}, 0.0f, std::max(p.groove_pool_ref_m, 1.0e-6f),
@@ -719,8 +739,16 @@ struct SampledDataRgba {
          p.weather_grip_strength > 1.0e-4f || p.weather_deposit_strength > 1.0e-4f ||
          p.weather_mottle_strength > 1.0e-4f || p.weather_pinhole_strength > 1.0e-4f);
     if (has_05_glaze) {
-        const auto w_uv = build_hat_meridian_disk_uv(
-            g, {sep_p, "X"}, {sep_p, "Y"}, {sep_p, "Z"}, p.weather_map_r_max_m);
+        const bool is_mesh_uv = (p.weather_uv_mode == "mesh_uv") ||
+                                (p.use_mesh_attrs && p.weather_uv_mode == "revolve_parametric");
+        const bool is_rev_uv = (p.weather_uv_mode == "revolve_parametric") || is_mesh_uv;
+        const auto w_uv = is_mesh_uv
+            ? build_mesh_uv_cm(g)
+            : (p.weather_uv_mode == "revolve_parametric"
+                   ? build_revolve_parametric_uv_cm(g)
+                   : build_hat_meridian_disk_uv(
+                         g, {sep_p, "X"}, {sep_p, "Y"}, {sep_p, "Z"}, p.weather_map_r_max_m));
+        const char *tex_ext = is_rev_uv ? "REPEAT" : "CLIP";
         const auto fine_break = make_noise(g, obj_p, 38.0f, 4.0f, 0.62f, 0.18f);
         const auto micro_haze = make_noise(g, obj_p, 115.0f, 4.0f, 0.68f);
 
@@ -732,10 +760,10 @@ struct SampledDataRgba {
         std::optional<SampledDataRgba> env_s;
         std::optional<SampledDataRgba> wear_s;
         if (p.weather_env_map_image_id != 0u) {
-            env_s = sample_craft_data_map(g, w_uv, p.weather_env_map_image_id, "WeatherEnvGlaze");
+            env_s = sample_craft_data_map(g, w_uv, p.weather_env_map_image_id, "WeatherEnvGlaze", tex_ext);
         }
         if (p.weather_wear_map_image_id != 0u) {
-            wear_s = sample_craft_data_map(g, w_uv, p.weather_wear_map_image_id, "WeatherWearGlaze");
+            wear_s = sample_craft_data_map(g, w_uv, p.weather_wear_map_image_id, "WeatherWearGlaze", tex_ext);
         }
 
         // Large-scale 50-100 mm glaze kiln/aging tonal mottling (rich amber <-> sun-bleached straw)
@@ -1082,13 +1110,17 @@ struct SampledDataRgba {
         (p.weather_exposure_strength > 1.0e-4f || p.weather_runoff_strength > 1.0e-4f ||
          p.weather_deposit_strength > 1.0e-4f || p.weather_grip_strength > 1.0e-4f);
     if (has_05_bisque) {
-        const bool is_rev_uv = (p.weather_uv_mode == "revolve_parametric");
+        const bool is_mesh_uv = (p.weather_uv_mode == "mesh_uv") ||
+                                (p.use_mesh_attrs && p.weather_uv_mode == "revolve_parametric");
+        const bool is_rev_uv = (p.weather_uv_mode == "revolve_parametric") || is_mesh_uv;
         const auto sep_w = g.add_node(node_type::separate_xyz, "BisqueWeatherXYZ");
         check(g.connect({obj_attr, "Color"}, sep_w, "Vector"), "bisque_weather_xyz");
-        const auto w_uv = is_rev_uv
-            ? build_revolve_parametric_uv_cm(g)
-            : build_hat_meridian_disk_uv(
-                  g, {sep_w, "X"}, {sep_w, "Y"}, {sep_w, "Z"}, p.weather_map_r_max_m);
+        const auto w_uv = is_mesh_uv
+            ? build_mesh_uv_cm(g)
+            : (p.weather_uv_mode == "revolve_parametric"
+                   ? build_revolve_parametric_uv_cm(g)
+                   : build_hat_meridian_disk_uv(
+                         g, {sep_w, "X"}, {sep_w, "Y"}, {sep_w, "Z"}, p.weather_map_r_max_m));
         const char *tex_ext = is_rev_uv ? "REPEAT" : "CLIP";
         const auto stain_n = make_noise(g, obj_p, 28.0f, 4.0f, 0.62f, 0.22f);
 
@@ -1557,10 +1589,14 @@ struct SampledDataRgba {
         const auto u_w_runoff = decode_uniform_range(g, t7.a, 0.0f, 2.0f);
         const auto u_w_dep = decode_uniform_range(g, t8.r, 0.0f, 2.0f);
         const auto u_half_inv_rm = decode_uniform_range(g, t8.a, 0.0f, 8.0f);
-        const bool is_rev_uv = (p.weather_uv_mode == "revolve_parametric");
-        const auto w_uv = is_rev_uv
-            ? build_revolve_parametric_uv_cm(g)
-            : build_hat_meridian_disk_uv_dyn_cm(g, *sep_x, *sep_y, *sep_z, u_half_inv_rm);
+        const bool is_mesh_uv = (p.weather_uv_mode == "mesh_uv") ||
+                                (p.use_mesh_attrs && p.weather_uv_mode == "revolve_parametric");
+        const bool is_rev_uv = (p.weather_uv_mode == "revolve_parametric") || is_mesh_uv;
+        const auto w_uv = is_mesh_uv
+            ? build_mesh_uv_cm(g)
+            : (p.weather_uv_mode == "revolve_parametric"
+                   ? build_revolve_parametric_uv_cm(g)
+                   : build_hat_meridian_disk_uv_dyn_cm(g, *sep_x, *sep_y, *sep_z, u_half_inv_rm));
         const char *tex_ext = is_rev_uv ? "REPEAT" : "CLIP";
         const auto stain_n = make_noise(g, obj_p, 28.0f, 4.0f, 0.62f, 0.22f);
 
@@ -1813,6 +1849,134 @@ MaterialUniformStrip pack_ceramic_material_uniforms(const CeramicMaterialParams 
 }
 
 ShaderGraph build_ceramic_material_graph(const CeramicMaterialParams &params) {
+    if (params.archetype == "MAT_CALIBRATION") {
+        ShaderGraph g;
+        const auto bsdf = g.add_node(node_type::principled_bsdf, "CalibPrincipled");
+        check(g.set_input(bsdf, "BaseColor", SocketValue::color(params.base_color)) &&
+                  g.set_input(bsdf, "Metallic", SocketValue::floating(params.metallic)) &&
+                  g.set_input(bsdf, "Roughness", SocketValue::floating(params.roughness)) &&
+                  g.set_input(bsdf, "IOR", SocketValue::floating(params.ior)) &&
+                  g.set_input(bsdf, "SpecularIORLevel", SocketValue::floating(params.specular_ior_level)) &&
+                  g.set_input(bsdf, "CoatWeight", SocketValue::floating(params.coat_weight)) &&
+                  g.set_input(bsdf, "CoatRoughness", SocketValue::floating(params.coat_roughness)),
+              "calib_bsdf");
+        g.set_root(ShaderDomain::surface, OutputRef{bsdf, "Closure"});
+        return g;
+    }
+    if (params.archetype == "MAT_EMISSIVE_EMBER") {
+        ShaderGraph g;
+        const auto obj_attr = g.add_node(node_type::attribute, "EmberObjP");
+        check(g.set_property(obj_attr, "Attribute", SocketValue::string("hf:object_p")), "ember_obj");
+        const auto glow_n = make_noise(g, {obj_attr, "Vector"}, 26.0f, 4.0f, 0.65f, 0.35f);
+        const auto hot_m = make_map_range(g, glow_n, 0.38f, 0.78f, 0.0f, 1.0f);
+        const auto em_col = make_mix_color_const_b(g, hot_m, make_const_color(g, params.secondary_color), params.base_color);
+        const auto em_str = make_math_scale(g, hot_m, std::max(params.emission_strength, 1.5f));
+        const auto bsdf = g.add_node(node_type::principled_bsdf, "EmberPrincipled");
+        check(g.set_input(bsdf, "BaseColor", SocketValue::color({0.025f, 0.018f, 0.014f})) &&
+                  g.set_input(bsdf, "Roughness", SocketValue::floating(0.95f)) &&
+                  g.connect(em_col, bsdf, "EmissionColor") &&
+                  g.connect(em_str, bsdf, "EmissionStrength"),
+              "ember_bsdf");
+        g.set_root(ShaderDomain::surface, OutputRef{bsdf, "Closure"});
+        return g;
+    }
+    if (params.archetype == "MAT_AGED_WOOD" || params.archetype == "MAT_BAMBOO") {
+        ShaderGraph g;
+        const auto obj_attr = g.add_node(node_type::attribute, "WoodObjP");
+        check(g.set_property(obj_attr, "Attribute", SocketValue::string("hf:object_p")), "wood_obj");
+        const auto sep = g.add_node(node_type::separate_xyz, "WoodSep");
+        const auto comb = g.add_node(node_type::combine_xyz, "WoodStretch");
+        const float sx = (params.archetype == "MAT_BAMBOO") ? 2.5f : 1.8f;
+        const float sy = (params.archetype == "MAT_BAMBOO") ? 32.0f : 18.0f;
+        const float sz = (params.archetype == "MAT_BAMBOO") ? 32.0f : 16.0f;
+        check(g.connect({obj_attr, "Color"}, sep, "Vector") &&
+                  g.connect(make_math_scale(g, {sep, "X"}, sx), comb, "X") &&
+                  g.connect(make_math_scale(g, {sep, "Y"}, sy), comb, "Y") &&
+                  g.connect(make_math_scale(g, {sep, "Z"}, sz), comb, "Z"),
+              "wood_stretch");
+        const auto grain = make_noise(g, {comb, "Vector"}, std::max(params.grain_scale, 6.0f), 6.0f, 0.62f, 0.55f);
+        const auto fine = make_noise(g, {comb, "Vector"}, std::max(params.grain_scale * 3.5f, 22.0f), 4.0f, 0.65f, 0.15f);
+        const auto blotch = make_noise(g, {obj_attr, "Vector"}, 3.2f, 3.0f, 0.55f, 0.15f);
+        auto col = make_mix_color(g, grain, make_const_color(g, params.secondary_color), make_const_color(g, params.base_color));
+        col = make_mix_color_const_b(g, make_math_scale(g, make_map_range(g, blotch, 0.35f, 0.78f, 0.0f, 1.0f), 0.35f), col, params.edge_patina_color);
+        const auto r_out = make_map_range(g, grain, 0.25f, 0.80f, std::clamp(params.roughness - 0.12f, 0.18f, 0.90f), std::clamp(params.roughness + 0.14f, 0.25f, 0.96f));
+        const auto h_mix = make_math_binary(g, node_type::add_float, make_math_scale(g, grain, 0.72f), make_math_scale(g, fine, 0.28f));
+        const auto nrm = make_bump(g, h_mix, std::clamp(params.grain_bump_strength, 0.05f, 0.45f), std::max(params.grain_bump_distance, 0.002f));
+        const auto bsdf = g.add_node(node_type::principled_bsdf, "WoodPrincipled");
+        check(g.connect(col, bsdf, "BaseColor") &&
+                  g.set_input(bsdf, "Metallic", SocketValue::floating(0.0f)) &&
+                  g.connect(r_out, bsdf, "Roughness") &&
+                  g.set_input(bsdf, "SpecularIORLevel", SocketValue::floating(params.specular_ior_level)) &&
+                  g.set_input(bsdf, "CoatWeight", SocketValue::floating(params.coat_weight)) &&
+                  g.set_input(bsdf, "CoatRoughness", SocketValue::floating(params.coat_roughness)) &&
+                  g.connect(nrm, bsdf, "Normal"),
+              "wood_bsdf");
+        g.set_root(ShaderDomain::surface, OutputRef{bsdf, "Closure"});
+        return g;
+    }
+    if (params.archetype == "MAT_LIME_PLASTER" || params.archetype == "MAT_KILN_BRICK") {
+        ShaderGraph g;
+        const auto obj_attr = g.add_node(node_type::attribute, "WallObjP");
+        check(g.set_property(obj_attr, "Attribute", SocketValue::string("hf:object_p")), "wall_obj");
+        const bool is_brick = (params.archetype == "MAT_KILN_BRICK");
+        const auto macro = make_noise(g, {obj_attr, "Vector"}, is_brick ? 5.5f : 2.1f, 5.0f, 0.62f, 0.25f);
+        const auto grit = make_noise(g, {obj_attr, "Vector"}, is_brick ? 48.0f : 32.0f, 5.0f, 0.70f, 0.12f);
+        const auto patch = make_noise(g, {obj_attr, "Vector"}, is_brick ? 14.0f : 6.8f, 4.0f, 0.58f, 0.20f);
+        auto col = make_mix_color(g, macro, make_const_color(g, params.secondary_color), make_const_color(g, params.base_color));
+        col = make_mix_color_const_b(g, make_math_scale(g, make_map_range(g, patch, 0.56f, 0.84f, 0.0f, 1.0f), 0.45f), col, params.edge_patina_color);
+        const auto r_out = make_map_range(g, grit, 0.2f, 0.8f, std::clamp(params.roughness - 0.08f, 0.55f, 0.96f), std::clamp(params.roughness + 0.06f, 0.65f, 0.99f));
+        const auto h = make_math_binary(g, node_type::add_float, make_math_scale(g, macro, 0.45f), make_math_scale(g, grit, 0.55f));
+        const auto nrm = make_bump(g, h, std::clamp(params.grain_bump_strength, 0.10f, 0.55f), std::max(params.grain_bump_distance, 0.004f));
+        const auto bsdf = g.add_node(node_type::principled_bsdf, "WallPrincipled");
+        check(g.connect(col, bsdf, "BaseColor") &&
+                  g.set_input(bsdf, "Metallic", SocketValue::floating(0.0f)) &&
+                  g.connect(r_out, bsdf, "Roughness") &&
+                  g.set_input(bsdf, "DiffuseRoughness", SocketValue::floating(0.65f)) &&
+                  g.set_input(bsdf, "SpecularIORLevel", SocketValue::floating(params.specular_ior_level)) &&
+                  g.connect(nrm, bsdf, "Normal"),
+              "wall_bsdf");
+        g.set_root(ShaderDomain::surface, OutputRef{bsdf, "Closure"});
+        return g;
+    }
+    if (params.archetype == "MAT_BLUE_TILE") {
+        ShaderGraph g;
+        const auto obj_attr = g.add_node(node_type::attribute, "TileObjP");
+        check(g.set_property(obj_attr, "Attribute", SocketValue::string("hf:object_p")), "tile_obj");
+        const auto mott = make_noise(g, {obj_attr, "Vector"}, 3.8f, 4.0f, 0.58f, 0.15f);
+        const auto col = make_mix_color(g, mott, make_const_color(g, params.secondary_color), make_const_color(g, params.base_color));
+        const auto nrm = make_bump(g, mott, 0.12f, 0.004f);
+        const auto bsdf = g.add_node(node_type::principled_bsdf, "BlueTilePrincipled");
+        check(g.connect(col, bsdf, "BaseColor") &&
+                  g.set_input(bsdf, "Roughness", SocketValue::floating(params.roughness)) &&
+                  g.set_input(bsdf, "SpecularIORLevel", SocketValue::floating(0.50f)) &&
+                  g.set_input(bsdf, "CoatWeight", SocketValue::floating(std::max(params.coat_weight, 0.78f))) &&
+                  g.set_input(bsdf, "CoatRoughness", SocketValue::floating(std::clamp(params.coat_roughness, 0.08f, 0.25f))) &&
+                  g.connect(nrm, bsdf, "Normal"),
+              "blue_tile_bsdf");
+        g.set_root(ShaderDomain::surface, OutputRef{bsdf, "Closure"});
+        return g;
+    }
+    if (params.archetype == "MAT_LEAF_GOLD") {
+        ShaderGraph g;
+        const auto obj_attr = g.add_node(node_type::attribute, "LeafObjP");
+        check(g.set_property(obj_attr, "Attribute", SocketValue::string("hf:object_p")), "leaf_obj");
+        const auto var_n = make_noise(g, {obj_attr, "Vector"}, 14.0f, 3.0f, 0.55f, 0.1f);
+        const auto col = make_mix_color(g, var_n, make_const_color(g, params.secondary_color), make_const_color(g, params.base_color));
+        const auto bsdf = g.add_node(node_type::principled_bsdf, "LeafPrincipled");
+        check(g.connect(col, bsdf, "BaseColor") &&
+                  g.set_input(bsdf, "Roughness", SocketValue::floating(params.roughness)) &&
+                  g.set_input(bsdf, "SpecularIORLevel", SocketValue::floating(0.32f)),
+              "leaf_bsdf");
+        const auto trans = g.add_node(node_type::translucent_bsdf, "LeafTrans");
+        check(g.connect(col, trans, "Color"), "leaf_trans");
+        const auto mix_s = g.add_node(node_type::mix_closure, "LeafMixShader");
+        check(g.set_input(mix_s, "Factor", SocketValue::floating(0.38f)) &&
+                  g.connect({bsdf, "Closure"}, mix_s, "A") &&
+                  g.connect({trans, "Closure"}, mix_s, "B"),
+              "leaf_mix_shader");
+        g.set_root(ShaderDomain::surface, OutputRef{mix_s, "Closure"});
+        return g;
+    }
     if (params.archetype == "MAT_REPAIR_PAINT") {
         return params.uniform_image_id != 0u
             ? build_repair_paint_graph_uniform(params)
@@ -1958,12 +2122,80 @@ ShaderGraph build_groove_diagnostic_graph(bool is_phasetree, float groove_ref_m)
     return g;
 }
 
+ShaderGraph build_mesh_phase_diagnostic_graph(float object_tag) {
+    ShaderGraph g;
+    const auto em = g.add_node(node_type::emission, "MeshPhaseDiagOut");
+    const auto attr_ph = g.add_node(node_type::attribute, "MeshPhaseId");
+    const auto comb = g.add_node(node_type::combine_color, "MeshPackPhase");
+    check(g.set_property(attr_ph, "Attribute", SocketValue::string("hf_mesh_phase")) &&
+              g.connect({attr_ph, "Fac"}, comb, "R") &&
+              g.set_input(comb, "G", SocketValue::floating(0.0f)) &&
+              g.set_input(comb, "B", SocketValue::floating(object_tag)) &&
+              g.connect({comb, "Color"}, em, "Color") &&
+              g.set_input(em, "Strength", SocketValue::floating(1.0f)),
+          "mesh_phase_diag");
+    g.set_root(ShaderDomain::surface, OutputRef{em, "Closure"});
+    return g;
+}
+
 ShaderGraph build_world_dome_graph(Vec3f color, float strength) {
     ShaderGraph g;
     const auto bg = g.add_node(node_type::background, "StudioDome");
     check(g.set_input(bg, "Color", SocketValue::color(color)) &&
               g.set_input(bg, "Strength", SocketValue::floating(strength)),
           "world_dome");
+    g.set_root(ShaderDomain::surface, OutputRef{bg, "Closure"});
+    return g;
+}
+
+ShaderGraph build_sky_gradient_world_graph(
+    Vec3f horizon_col, Vec3f zenith_col, Vec3f ground_col,
+    Vec3f sun_dir_zup, Vec3f sun_glow_col, float strength) {
+    ShaderGraph g;
+    const auto tc = g.add_node(node_type::texture_coordinate, "SkyTexCoord");
+    const auto p2v = g.add_node(node_type::point_to_vector, "SkyP2V");
+    const auto nrm = g.add_node(node_type::vector_math, "SkyDirNorm");
+    const auto v2c = g.add_node(node_type::vector_to_color, "SkyV2C");
+    const auto sep = g.add_node(node_type::separate_xyz, "SkySepXYZ");
+    check(g.connect({tc, "Generated"}, p2v, "Point") &&
+              g.set_property(nrm, "Operation", SocketValue::string("NORMALIZE")) &&
+              g.connect({p2v, "Vector"}, nrm, "A") &&
+              g.connect({nrm, "Vector"}, v2c, "Vector") &&
+              g.connect({v2c, "Color"}, sep, "Vector"),
+          "sky_dir");
+    // Sky vertical gradient (Z in Psycles Z-up == elevation sin)
+    const auto t_up = make_map_range(g, {sep, "Z"}, 0.0f, 0.55f, 0.0f, 1.0f, true, "SMOOTHSTEP");
+    const auto t_dn = make_map_range(g, {sep, "Z"}, -0.25f, 0.02f, 0.0f, 1.0f, true, "SMOOTHSTEP");
+    auto sky = make_mix_color(g, t_up, make_const_color(g, horizon_col), make_const_color(g, zenith_col));
+    sky = make_mix_color(g, t_dn, make_const_color(g, ground_col), sky);
+
+    // Subtle atmospheric forward-scatter glow around sun direction
+    const float sun_len = std::sqrt(
+        sun_dir_zup.x * sun_dir_zup.x + sun_dir_zup.y * sun_dir_zup.y + sun_dir_zup.z * sun_dir_zup.z);
+    if (sun_len > 1.0e-5f && (sun_glow_col.x > 0.0f || sun_glow_col.y > 0.0f || sun_glow_col.z > 0.0f)) {
+        const Vec3f sd{sun_dir_zup.x / sun_len, sun_dir_zup.y / sun_len, sun_dir_zup.z / sun_len};
+        const auto dot_s = g.add_node(node_type::vector_math, "SkySunDot");
+        check(g.set_property(dot_s, "Operation", SocketValue::string("DOT_PRODUCT")) &&
+                  g.connect({nrm, "Vector"}, dot_s, "A") &&
+                  g.set_input(dot_s, "B", SocketValue::vector(sd)),
+              "sky_sun_dot");
+        const auto glow_m = make_map_range(g, {dot_s, "Value"}, 0.72f, 0.996f, 0.0f, 1.0f, true, "SMOOTHSTEP");
+        const auto glow_p = make_math_binary(g, node_type::multiply_float, glow_m, glow_m);
+        const auto glow_c = g.add_node(node_type::mix_color, "SkyAddSunGlow");
+        check(g.set_property(glow_c, "BlendMode", SocketValue::string("ADD")) &&
+                  g.set_property(glow_c, "ClampFactor", SocketValue::boolean(true)) &&
+                  g.set_property(glow_c, "ClampResult", SocketValue::boolean(false)) &&
+                  g.connect(glow_p, glow_c, "Factor") &&
+                  g.connect(sky, glow_c, "A") &&
+                  g.set_input(glow_c, "B", SocketValue::color(sun_glow_col)),
+              "sky_sun_add");
+        sky = {glow_c, "Color"};
+    }
+
+    const auto bg = g.add_node(node_type::background, "SkyGradBG");
+    check(g.connect(sky, bg, "Color") &&
+              g.set_input(bg, "Strength", SocketValue::floating(strength)),
+          "sky_grad_bg");
     g.set_root(ShaderDomain::surface, OutputRef{bg, "Closure"});
     return g;
 }
