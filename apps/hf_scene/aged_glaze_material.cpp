@@ -304,6 +304,24 @@ struct SampledHat07History {
     return {uv, "Vector"};
 }
 
+[[nodiscard]] OutputRef build_mesh_uv_07(ShaderGraph &g) {
+    const auto uvm = g.add_node(node_type::uv_map, "MeshUVMap07");
+    const auto p2v = g.add_node(node_type::point_to_vector, "MeshUVP2V07");
+    const auto v2c = g.add_node(node_type::vector_to_color, "MeshUVV2C07");
+    const auto sep = g.add_node(node_type::separate_xyz, "MeshUVSep07");
+    check(g.connect({uvm, "UV"}, p2v, "Point") &&
+              g.connect({p2v, "Vector"}, v2c, "Vector") &&
+              g.connect({v2c, "Color"}, sep, "Vector"),
+          "mesh_uv_sep_07");
+    const auto v_clamped = make_clamp_range(g, {sep, "Y"}, 0.001f, 0.999f);
+    const auto uv = g.add_node(node_type::combine_xyz, "MeshUVComb07");
+    check(g.connect({sep, "X"}, uv, "X") &&
+              g.connect(v_clamped, uv, "Y") &&
+              g.set_input(uv, "Z", SocketValue::floating(0.0f)),
+          "mesh_uv_comb_07");
+    return {uv, "Vector"};
+}
+
 // Single authoritative 07 full-hat / revolve 4-zone parser (07-golden-hat.md Sec 2.2 & Spike 3).
 // Used identically by Beauty BSDF, glaze06_bsdf diag, and glaze06_zones diag!
 void sample_hat_07_zones_once(
@@ -314,16 +332,23 @@ void sample_hat_07_zones_once(
         throw std::runtime_error{
             "MAT_GOLDEN_GLAZE_07 requires weather_env_map_path and weather_wear_map_path (never falls back to coupon)"};
     }
-    const bool is_rev_uv = (craft.weather_uv_mode == "revolve_parametric");
-    const auto w_uv = is_rev_uv
-        ? build_revolve_parametric_uv_07(g)
-        : build_hat_meridian_disk_uv_07(g, sep_x, sep_y, sep_z, craft.weather_map_r_max_m);
+    const bool is_mesh_uv = (craft.weather_uv_mode == "mesh_uv") ||
+                            (craft.use_mesh_attrs && craft.weather_uv_mode == "revolve_parametric");
+    const bool is_rev_uv = (craft.weather_uv_mode == "revolve_parametric") || is_mesh_uv;
+    const auto w_uv = is_mesh_uv
+        ? build_mesh_uv_07(g)
+        : (craft.weather_uv_mode == "revolve_parametric"
+               ? build_revolve_parametric_uv_07(g)
+               : build_hat_meridian_disk_uv_07(g, sep_x, sep_y, sep_z, craft.weather_map_r_max_m));
     const char *tex_ext = is_rev_uv ? "REPEAT" : "CLIP";
     const auto env = sample_data_rgba_07(g, w_uv, craft.weather_env_map_image_id, "Hat07WeatherEnv", tex_ext);
     const auto wear = sample_data_rgba_07(g, w_uv, craft.weather_wear_map_image_id, "Hat07WeatherWear", tex_ext);
 
     const auto gd_attr = g.add_node(node_type::attribute, "Hat07GrooveDepth");
-    check(g.set_property(gd_attr, "Attribute", SocketValue::string("hf:groove_depth")), "hat07_groove_depth");
+    check(g.set_property(
+              gd_attr, "Attribute",
+              SocketValue::string(craft.use_mesh_attrs ? "hf_mesh_groove" : "hf:groove_depth")),
+          "hat07_groove_depth");
     const float grv_ref = (craft.groove_pool_ref_m > 1.0e-5f) ? craft.groove_pool_ref_m : 0.018f;
     const auto grv_norm = make_map_range(g, {gd_attr, "Fac"}, 0.0f, grv_ref, 0.0f, 1.0f, true, "LINEAR");
 
@@ -1224,15 +1249,22 @@ struct AgedGlaze06Eval {
         const auto t25 = sample_uniform_texel(g, uid, 25u);
         const auto u_grv_ref_inv = decode_uniform_range(g, t24.a, 0.0f, 256.0f);
         const auto u_half_inv_rm = decode_uniform_range(g, t25.b, 0.0f, 8.0f);
-        const bool is_rev_uv = (craft->weather_uv_mode == "revolve_parametric");
-        const auto w_uv = is_rev_uv
-            ? build_revolve_parametric_uv_07(g)
-            : build_hat_meridian_disk_uv_07_dyn(g, sep_x, sep_y, sep_z, u_half_inv_rm);
+        const bool is_mesh_uv = (craft->weather_uv_mode == "mesh_uv") ||
+                                (craft->use_mesh_attrs && craft->weather_uv_mode == "revolve_parametric");
+        const bool is_rev_uv = (craft->weather_uv_mode == "revolve_parametric") || is_mesh_uv;
+        const auto w_uv = is_mesh_uv
+            ? build_mesh_uv_07(g)
+            : (craft->weather_uv_mode == "revolve_parametric"
+                   ? build_revolve_parametric_uv_07(g)
+                   : build_hat_meridian_disk_uv_07_dyn(g, sep_x, sep_y, sep_z, u_half_inv_rm));
         const char *tex_ext = is_rev_uv ? "REPEAT" : "CLIP";
         const auto env = sample_data_rgba_07(g, w_uv, craft->weather_env_map_image_id, "Hat07WeatherEnvU", tex_ext);
         const auto wear = sample_data_rgba_07(g, w_uv, craft->weather_wear_map_image_id, "Hat07WeatherWearU", tex_ext);
         const auto gd_attr = g.add_node(node_type::attribute, "Hat07GrooveDepthU");
-        check(g.set_property(gd_attr, "Attribute", SocketValue::string("hf:groove_depth")), "hat07_gd_u");
+        check(g.set_property(
+                  gd_attr, "Attribute",
+                  SocketValue::string(craft->use_mesh_attrs ? "hf_mesh_groove" : "hf:groove_depth")),
+              "hat07_gd_u");
         const auto grv_norm = make_clamp01(
             g, make_math_binary(g, node_type::multiply_float, {gd_attr, "Fac"}, u_grv_ref_inv));
         const auto lee_raw = make_clamp01(
