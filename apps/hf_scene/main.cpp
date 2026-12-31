@@ -1,5 +1,6 @@
 #include "aged_glaze_material.h"
 #include "ceramic_materials.h"
+#include "env_materials.h"
 #include "../common/device.h"
 
 #include <psycles/core/math.h>
@@ -66,6 +67,8 @@ struct CliOptions {
     std::optional<std::uint32_t> max_bounces;
     bool skip_phase_pass{false};
     bool minimal_passes{false};
+    bool disable_mesh_emission{false};                    // Spike 08 §5.2 controlled light pair
+    bool box_filter{false};                               // Spike 08 §3.3.5 LOD0 texel-center readback
     std::optional<float> step_relax;
     std::optional<std::uint32_t> max_steps;
     std::optional<std::uint32_t> refine_steps;
@@ -185,6 +188,8 @@ CliOptions parse_cli(int argc, char **argv) {
         else if (key == "--skip-phase-pass") { o.skip_phase_pass = true; }
         else if (key == "--no-material-uniforms") { o.use_material_uniforms = false; }
         else if (key == "--pt-eval-server") { o.pt_eval_server = true; }
+        else if (key == "--disable-mesh-emission") { o.disable_mesh_emission = true; }
+        else if (key == "--box-filter") { o.box_filter = true; }
         else if (key == "--scalar-preview-scenes") {
             const auto sv = arg();
             for (std::size_t pos = 0u; pos < sv.size();) {
@@ -203,9 +208,14 @@ CliOptions parse_cli(int argc, char **argv) {
         throw std::runtime_error{"--scene FILE.hf_scene.json is required"};
     }
     if (o.mode != "beauty" && o.mode != "clay" &&
+        o.mode != "clay_042" && o.mode != "flat_mat" && o.mode != "mat_id" &&
+        o.mode != "env_readback_a_rgb" && o.mode != "env_readback_a_alpha" &&
+        o.mode != "env_readback_b_rgb" && o.mode != "env_readback_b_alpha" &&
+        o.mode != "env_albedo" && o.mode != "env_roughness" &&
+        o.mode != "env_normal" && o.mode != "env_ao" &&
         o.mode != "roughness" && o.mode != "fields_env" && o.mode != "fields_wear" &&
         o.mode != "glaze06_bsdf" && o.mode != "glaze06_zones") {
-        throw std::runtime_error{"--mode must be beauty|clay|roughness|fields_env|fields_wear|glaze06_bsdf|glaze06_zones"};
+        throw std::runtime_error{"unsupported --mode: " + o.mode};
     }
     return o;
 }
@@ -755,11 +765,29 @@ struct LoadedHfScene {
     std::uint32_t default_glossy_bounces{4u};
     std::uint32_t default_transmission_bounces{6u};
     float exposure_ev{0.0f};
+    std::uint32_t emissive_mesh_faces{0u};
 };
+
+[[nodiscard]] bool is_env_diag_mode(const std::string &mode) noexcept {
+    return mode == "env_readback_a_rgb" || mode == "env_readback_a_alpha" ||
+           mode == "env_readback_b_rgb" || mode == "env_readback_b_alpha" ||
+           mode == "env_albedo" || mode == "env_roughness" ||
+           mode == "env_normal" || mode == "env_ao" || mode == "mat_id";
+}
+
+[[nodiscard]] EmissionSampling parse_emission_sampling(const std::string &s) noexcept {
+    const auto u = upper_ascii(s);
+    if (u == "NONE" || u == "OFF" || u == "FALSE") return EmissionSampling::none;
+    if (u == "FRONT") return EmissionSampling::front;
+    if (u == "BACK") return EmissionSampling::back;
+    if (u == "FRONT_BACK" || u == "BOTH") return EmissionSampling::front_back;
+    return EmissionSampling::automatic;
+}
 
 [[nodiscard]] LoadedHfScene load_hf_scene_ir(
     const fs::path &path, const std::string &mode, const std::string &camera_override,
-    std::optional<std::uint32_t> height_override, bool use_material_uniforms = true) {
+    std::optional<std::uint32_t> height_override, bool use_material_uniforms = true,
+    bool disable_mesh_emission = false) {
     std::ifstream ifs{path, std::ios::binary};
     if (!ifs) {
         throw std::runtime_error{"Failed to open Scene IR file: " + path.string()};
@@ -833,9 +861,19 @@ struct LoadedHfScene {
     yyjson_val *mats_obj = req_obj(root, "materials", "root");
     std::map<std::string, CeramicMaterialParams> mat_params;
     std::map<std::string, AgedGlaze06Params> aged06_params;
+    std::map<std::string, EnvCraftMaterialParams> env_params;
+    std::map<std::string, EmissionSampling> mat_emission_sampling;
     std::map<std::string, MaterialId> mat_ids;
     std::map<std::string, ImageId> craft_image_cache;
     std::uint64_t next_id = 1u;
+
+    // Shared 1x1 neutral fallback atlases for env materials without custom hist_a / hist_b
+    const ImageId neutral_hist_a_id{next_id++};
+    const ImageId neutral_hist_b_id{next_id++};
+    out.beauty_scene.images.emplace(
+        neutral_hist_a_id, make_neutral_env_atlas_image_desc("env_neutral_a", {0.82f, 0.0f, 0.0f}, 0.0f));
+    out.beauty_scene.images.emplace(
+        neutral_hist_b_id, make_neutral_env_atlas_image_desc("env_neutral_b", {0.0f, 0.0f, 0.0f}, 1.0f));
 
     auto register_craft_png = [&](const std::string &raw_path) -> std::uint64_t {
         if (raw_path.empty()) { return 0u; }
@@ -1044,6 +1082,69 @@ struct LoadedHfScene {
         const MaterialId mid{next_id++};
         mat_params.emplace(p.name, p);
         aged06_params.emplace(p.name, a6);
+        mat_emission_sampling.emplace(p.name, parse_emission_sampling(opt_str(mv, "emission_sampling", "automatic")));
+
+        EnvCraftMaterialParams ep{};
+        ep.name = p.name;
+        ep.archetype = p.archetype;
+        ep.color_a = p.base_color;
+        ep.color_b = p.secondary_color;
+        ep.color_c = p.edge_patina_color;
+        ep.color_d = p.pooling_color;
+        ep.roughness_a = p.roughness;
+        ep.roughness_b = p.roughness;
+        ep.metallic = p.metallic;
+        ep.specular_ior_level = p.specular_ior_level;
+        ep.coat_weight = p.coat_weight;
+        ep.coat_roughness = p.coat_roughness;
+        ep.emission_strength = p.emission_strength;
+        ep.bump_strength = p.grain_bump_strength;
+        ep.bump_distance_m = p.grain_bump_distance;
+        ep.ring_freq = p.grain_scale;
+        ep.mat_family_id = opt_float(mv, "mat_family_id",
+            (p.archetype == "MAT_ENV_TIMBER_LACQUER" || p.archetype == "MAT_AGED_WOOD") ? 2.0f :
+            (p.archetype == "MAT_ENV_KILN_MASONRY" || p.archetype == "MAT_KILN_BRICK") ? 3.0f :
+            (p.archetype == "MAT_ENV_LIME_PLASTER" || p.archetype == "MAT_LIME_PLASTER") ? 4.0f :
+            (p.archetype == "MAT_ENV_KILN_EMBER" || p.archetype == "MAT_EMISSIVE_EMBER") ? 5.0f :
+            (p.archetype == "MAT_AGED_GLAZE_06" || p.archetype == "MAT_GOLDEN_GLAZE_07" ||
+             p.archetype == "MAT_CRACKLED_GLAZE" || p.archetype == "MAT_REPAIR_PAINT" ||
+             p.archetype == "MAT_STONEWARE_BISQUE") ? 1.0f : 6.0f);
+        ep.mat_object_tag = opt_float(mv, "mat_object_tag", 1.0f);
+        if (yyjson_val *ec = yyjson_obj_get(mv, "env_craft"); ec && yyjson_is_obj(ec)) {
+            ep.color_a = opt_vec3(ec, "color_a", ep.color_a);
+            ep.color_b = opt_vec3(ec, "color_b", ep.color_b);
+            ep.color_c = opt_vec3(ec, "color_c", ep.color_c);
+            ep.color_d = opt_vec3(ec, "color_d", ep.color_d);
+            ep.color_e = opt_vec3(ec, "color_e", ep.color_e);
+            ep.color_f = opt_vec3(ec, "color_f", ep.color_f);
+            ep.color_g = opt_vec3(ec, "color_g", ep.color_g);
+            ep.roughness_a = opt_float(ec, "roughness_a", ep.roughness_a);
+            ep.roughness_b = opt_float(ec, "roughness_b", ep.roughness_b);
+            ep.roughness_burnish = opt_float(ec, "roughness_burnish", ep.roughness_burnish);
+            ep.specular_ior_level = opt_float(ec, "specular_ior_level", ep.specular_ior_level);
+            ep.coat_weight = opt_float(ec, "coat_weight", ep.coat_weight);
+            ep.coat_roughness = opt_float(ec, "coat_roughness", ep.coat_roughness);
+            ep.metallic = opt_float(ec, "metallic", ep.metallic);
+            ep.emission_strength = opt_float(ec, "emission_strength", ep.emission_strength);
+            ep.grain_axis = opt_float(ec, "grain_axis", ep.grain_axis);
+            ep.ring_freq = opt_float(ec, "ring_freq", ep.ring_freq);
+            ep.detail_scale = opt_float(ec, "detail_scale", ep.detail_scale);
+            ep.bump_strength = opt_float(ec, "bump_strength", ep.bump_strength);
+            ep.bump_distance_m = opt_float(ec, "bump_distance_m", ep.bump_distance_m);
+            ep.groove_depth_m = opt_float(ec, "groove_depth_m", ep.groove_depth_m);
+            ep.end_grain_strength = opt_float(ec, "end_grain_strength", ep.end_grain_strength);
+            ep.history_enable = opt_float(ec, "history_enable", ep.history_enable);
+            ep.mat_family_id = opt_float(ec, "mat_family_id", ep.mat_family_id);
+            ep.mat_object_tag = opt_float(ec, "mat_object_tag", ep.mat_object_tag);
+            const std::uint64_t ha_id = register_craft_png(opt_str(ec, "hist_a_path", ""));
+            const std::uint64_t hb_id = register_craft_png(opt_str(ec, "hist_b_path", ""));
+            ep.hist_a_image_id = (ha_id != 0u) ? ha_id : neutral_hist_a_id.value;
+            ep.hist_b_image_id = (hb_id != 0u) ? hb_id : neutral_hist_b_id.value;
+        } else {
+            ep.hist_a_image_id = neutral_hist_a_id.value;
+            ep.hist_b_image_id = neutral_hist_b_id.value;
+        }
+        env_params.emplace(p.name, ep);
         mat_ids.emplace(p.name, mid);
     }
 
@@ -1051,6 +1152,9 @@ struct LoadedHfScene {
     // by the floor or active PhaseTree phases (slashes PTX size & JIT time 4x!).
     std::map<std::string, bool> mat_emitted;
     const bool is_weather_debug = (mode == "roughness" || mode == "fields_env" || mode == "fields_wear");
+    const bool is_env_diag = is_env_diag_mode(mode);
+    const bool is_flat_mat = (mode == "flat_mat");
+    const bool is_clay_042 = (mode == "clay_042");
     auto ensure_material = [&](const std::string &mname) -> MaterialId {
         const auto mit = mat_ids.find(mname);
         if (mit == mat_ids.end()) {
@@ -1059,40 +1163,99 @@ struct LoadedHfScene {
         if (!mat_emitted[mname]) {
             auto mp = mat_params.at(mname);
             auto a6 = aged06_params.at(mname);
+            auto ep = env_params.at(mname);
+            EmissionSampling em_samp = mat_emission_sampling.at(mname);
+            const bool is_env_arch = is_env_craft_archetype(mp.archetype);
+            const bool is_ember_mat = (mp.archetype == "MAT_ENV_KILN_EMBER" || mp.archetype == "MAT_EMISSIVE_EMBER");
             const bool is_g06_07 = (mp.archetype == "MAT_AGED_GLAZE_06" || mp.archetype == "MAT_GOLDEN_GLAZE_07");
             const bool is_workshop_arch =
                 (mp.archetype == "MAT_AGED_WOOD" || mp.archetype == "MAT_LIME_PLASTER" ||
                  mp.archetype == "MAT_KILN_BRICK" || mp.archetype == "MAT_BLUE_TILE" ||
                  mp.archetype == "MAT_LEAF_GOLD" || mp.archetype == "MAT_BAMBOO" ||
                  mp.archetype == "MAT_EMISSIVE_EMBER" || mp.archetype == "MAT_CALIBRATION");
-            if (use_material_uniforms && mode == "beauty" && !is_workshop_arch) {
-                if (is_g06_07) {
-                    const ImageId uid{next_id++};
-                    out.beauty_scene.images.emplace(
-                        uid, make_uniform_strip_image_desc(mname, pack_aged_glaze_06_uniforms(a6, &mp)));
-                    a6.uniform_image_id = uid.value;
-                } else if (mp.archetype == "MAT_REPAIR_PAINT" ||
-                           (mp.archetype != "MAT_CRACKLED_GLAZE" && mp.coat_weight <= 0.25f &&
-                            mp.archetype != "MAT_STUDIO_SWEEP" && mp.archetype != "MAT_GREY_CLAY" &&
-                            mp.archetype != "MAT_HAMMERED_BRONZE" && mp.metallic <= 0.5f)) {
-                    const ImageId uid{next_id++};
-                    out.beauty_scene.images.emplace(
-                        uid, make_uniform_strip_image_desc(mname, pack_ceramic_material_uniforms(mp)));
-                    mp.uniform_image_id = uid.value;
-                }
+
+            if (is_flat_mat) {
+                // Spike 08 §5.3 Step B: disable micro-normals across ALL materials!
+                mp.grain_bump_strength = 0.0f;
+                mp.brush_bump_strength = 0.0f;
+                mp.crackle_bump_strength = 0.0f;
+                mp.crack_map_bump_strength = 0.0f;
+                mp.crack_map_coat_bump_strength = 0.0f;
+                a6.macro_body_bump_strength = 0.0f;
+                a6.macro_coat_bump_strength = 0.0f;
+                a6.peel_coat_bump = 0.0f;
+                a6.peel_body_bump = 0.0f;
+                a6.pit_coat_bump = 0.0f;
+                a6.pinhole_bump_strength = 0.0f;
+                ep.bump_strength = 0.0f;
             }
-            ShaderGraph sg = (mode == "glaze06_bsdf")
-                ? build_aged_glaze_06_bsdf_diag_graph(a6, !is_g06_07, &mp)
-                : (mode == "glaze06_zones")
-                    ? build_aged_glaze_06_zones_diag_graph(a6, &mp)
-                    : is_weather_debug
-                        ? build_weathering_debug_graph(mp, mode)
-                        : (is_g06_07
-                               ? build_aged_glaze_06_graph(a6, &mp)
-                               : build_ceramic_material_graph(mp));
-            out.beauty_scene.materials.emplace(
-                mit->second,
-                MaterialDesc{.name = mname, .shader = std::move(sg)});
+            if (disable_mesh_emission && is_ember_mat) {
+                mp.emission_strength = 0.0f;
+                ep.emission_strength = 0.0f;
+                em_samp = EmissionSampling::none;
+            }
+
+            ShaderGraph sg;
+            if (mode == "mat_id") {
+                sg = build_mat_id_graph(ep.mat_family_id, ep.mat_object_tag);
+                em_samp = EmissionSampling::none;
+            } else if (is_clay_042) {
+                if (is_ember_mat && !disable_mesh_emission) {
+                    if (is_env_arch) {
+                        const ImageId uid{next_id++};
+                        out.beauty_scene.images.emplace(uid, make_uniform_strip_image_desc(mname, pack_env_craft_uniforms(ep)));
+                        ep.uniform_image_id = uid.value;
+                        sg = build_step_a_clay042_graph(true, &ep);
+                    } else {
+                        sg = build_ceramic_material_graph(mp);
+                    }
+                } else {
+                    sg = build_step_a_clay042_graph(false, nullptr);
+                    em_samp = EmissionSampling::none;
+                }
+            } else if (is_env_arch) {
+                const ImageId uid{next_id++};
+                out.beauty_scene.images.emplace(
+                    uid, make_uniform_strip_image_desc(mname, pack_env_craft_uniforms(ep)));
+                ep.uniform_image_id = uid.value;
+                if (is_env_diag) {
+                    sg = build_env_readback_graph(ep, mode, is_flat_mat);
+                    em_samp = EmissionSampling::none;
+                } else {
+                    sg = build_env_craft_material_graph(ep, is_flat_mat, disable_mesh_emission);
+                }
+            } else {
+                if (use_material_uniforms && (mode == "beauty" || is_flat_mat) && !is_workshop_arch) {
+                    if (is_g06_07) {
+                        const ImageId uid{next_id++};
+                        out.beauty_scene.images.emplace(
+                            uid, make_uniform_strip_image_desc(mname, pack_aged_glaze_06_uniforms(a6, &mp)));
+                        a6.uniform_image_id = uid.value;
+                    } else if (mp.archetype == "MAT_REPAIR_PAINT" ||
+                               (mp.archetype != "MAT_CRACKLED_GLAZE" && mp.coat_weight <= 0.25f &&
+                                mp.archetype != "MAT_STUDIO_SWEEP" && mp.archetype != "MAT_GREY_CLAY" &&
+                                mp.archetype != "MAT_HAMMERED_BRONZE" && mp.metallic <= 0.5f)) {
+                        const ImageId uid{next_id++};
+                        out.beauty_scene.images.emplace(
+                            uid, make_uniform_strip_image_desc(mname, pack_ceramic_material_uniforms(mp)));
+                        mp.uniform_image_id = uid.value;
+                    }
+                }
+                sg = (mode == "glaze06_bsdf")
+                    ? build_aged_glaze_06_bsdf_diag_graph(a6, !is_g06_07, &mp)
+                    : (mode == "glaze06_zones")
+                        ? build_aged_glaze_06_zones_diag_graph(a6, &mp)
+                        : is_weather_debug
+                            ? build_weathering_debug_graph(mp, mode)
+                            : (is_g06_07
+                                   ? build_aged_glaze_06_graph(a6, &mp)
+                                   : build_ceramic_material_graph(mp));
+            }
+            MaterialDesc mdesc{};
+            mdesc.name = mname;
+            mdesc.shader = std::move(sg);
+            mdesc.emission_sampling = em_samp;
+            out.beauty_scene.materials.emplace(mit->second, std::move(mdesc));
             mat_emitted[mname] = true;
         }
         return mit->second;
@@ -1121,7 +1284,10 @@ struct LoadedHfScene {
     const Vec3f dome_col = opt_vec3(env, "dome_color_linear", {0.5f, 0.5f, 0.5f});
     const float dome_str = opt_float(env, "dome_strength", 1.0f);
     const MaterialId world_mat_id{next_id++};
-    if (yyjson_obj_get(env, "horizon_color_linear") && yyjson_obj_get(env, "zenith_color_linear")) {
+    if (is_env_diag) {
+        out.beauty_scene.materials.emplace(
+            world_mat_id, MaterialDesc{.name = "diag_black_world", .shader = build_world_dome_graph({0.0f, 0.0f, 0.0f}, 1.0f)});
+    } else if (yyjson_obj_get(env, "horizon_color_linear") && yyjson_obj_get(env, "zenith_color_linear")) {
         const Vec3f hor_c = req_vec3(env, "horizon_color_linear", "environment");
         const Vec3f zen_c = req_vec3(env, "zenith_color_linear", "environment");
         const Vec3f grd_c = opt_vec3(env, "ground_color_linear", {0.06f, 0.055f, 0.05f});
@@ -1212,15 +1378,19 @@ struct LoadedHfScene {
         }
         auto mp = mit->second;
         auto a6 = aged06_params.at(mname);
+        auto ep = env_params.at(mname);
         mp.name = key;
         mp.use_mesh_attrs = true;
         if (mp.weather_uv_mode == "revolve_parametric") {
             mp.weather_uv_mode = "mesh_uv";
         }
         a6.name = key;
+        ep.name = key;
         const MaterialId mid{next_id++};
         mat_params.emplace(key, mp);
         aged06_params.emplace(key, a6);
+        env_params.emplace(key, ep);
+        mat_emission_sampling.emplace(key, mat_emission_sampling.at(mname));
         mat_ids.emplace(key, mid);
         p1_mesh_mat_clones.emplace(key, key);
         return ensure_material(key);
@@ -1346,7 +1516,16 @@ struct LoadedHfScene {
                 const auto i2 = static_cast<std::uint32_t>(i_idx[ti * 3u + 2u]);
                 tm.triangles[ti] = {i0, i1, i2};
                 const auto ph = (i0 < nv) ? v_phase[i0] : 0u;
-                tm.triangle_material_slots[ti] = (ph < n_slots) ? ph : 0u;
+                const auto slot = (ph < n_slots) ? ph : 0u;
+                tm.triangle_material_slots[ti] = slot;
+                const auto &mn_slot = phase_mat_names[slot];
+                if (auto mpit = mat_params.find(mn_slot); mpit != mat_params.end()) {
+                    const auto &arch = mpit->second.archetype;
+                    if (!disable_mesh_emission &&
+                        (arch == "MAT_ENV_KILN_EMBER" || arch == "MAT_EMISSIVE_EMBER")) {
+                        ++out.emissive_mesh_faces;
+                    }
+                }
             }
 
             const Mat4f world_xform = mul_mat4(m_y2z, make_hf_trs(pos, rot, scl));
@@ -2016,7 +2195,8 @@ int main(int argc, char **argv) try {
     if (!o.devices.prepare(argv[0])) { return 1; }
     if (o.devices.list_devices) { return 0; }
 
-    auto loaded = load_hf_scene_ir(o.scene_path, o.mode, o.camera_name, o.height, o.use_material_uniforms);
+    auto loaded = load_hf_scene_ir(
+        o.scene_path, o.mode, o.camera_name, o.height, o.use_material_uniforms, o.disable_mesh_emission);
     const std::uint32_t width = o.width.value_or(loaded.default_width);
     const std::uint32_t height = o.height.value_or(loaded.default_height);
     const std::uint32_t spp = o.spp.value_or(loaded.default_spp);
@@ -2166,12 +2346,13 @@ int main(int argc, char **argv) try {
     }
     settings.seed = seed;
     settings.transparent_background = false;
-    settings.pixel_filter = PixelFilter::blackman_harris;
-    settings.filter_width = 1.5f;
-    settings.integrator.max_bounces = max_bounces;
-    settings.integrator.diffuse_bounces = std::min(max_bounces, loaded.default_diffuse_bounces);
-    settings.integrator.glossy_bounces = std::min(max_bounces, loaded.default_glossy_bounces);
-    settings.integrator.transmission_bounces = std::min(max_bounces, loaded.default_transmission_bounces);
+    const bool use_box_diag = o.box_filter || is_env_diag_mode(o.mode);
+    settings.pixel_filter = use_box_diag ? PixelFilter::box : PixelFilter::blackman_harris;
+    settings.filter_width = use_box_diag ? 1.0f : 1.5f;
+    settings.integrator.max_bounces = use_box_diag ? 0u : max_bounces;
+    settings.integrator.diffuse_bounces = use_box_diag ? 0u : std::min(max_bounces, loaded.default_diffuse_bounces);
+    settings.integrator.glossy_bounces = use_box_diag ? 0u : std::min(max_bounces, loaded.default_glossy_bounces);
+    settings.integrator.transmission_bounces = use_box_diag ? 0u : std::min(max_bounces, loaded.default_transmission_bounces);
     settings.integrator.sample_clamp_indirect = 10.0f;
     settings.integrator.filter_glossy = 0.5f;
     settings.integrator.use_light_tree = false;
@@ -2506,6 +2687,7 @@ int main(int argc, char **argv) try {
            << "  \"seed\": " << seed << ",\n"
            << "  \"max_bounces\": " << max_bounces << ",\n"
            << "  \"exposure_ev\": " << loaded.exposure_ev << ",\n"
+           << "  \"emissive_mesh_faces\": " << loaded.emissive_mesh_faces << ",\n"
            << "  \"compile_s\": " << compile_s << ",\n"
            << "  \"render_s\": " << render_s << ",\n"
            << "  \"phase_diag_s\": " << phase_s << ",\n"
