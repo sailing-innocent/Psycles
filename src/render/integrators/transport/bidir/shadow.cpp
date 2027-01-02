@@ -112,6 +112,7 @@ static Float3 surface_transmittance(
           scene->ooc_accel_cache && scene->ooc_accel_cache->has_ooc_geometries();
       if (scene->traversal_shadow_opacity_buffer.has_value() &&
           scene->curve_geometries.empty() &&
+          scene->phasetree_geometries.empty() &&
           !scene->indexed_quads &&
           !scene->has_shadow_links &&
           !has_ooc_geoms) {

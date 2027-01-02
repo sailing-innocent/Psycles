@@ -77,7 +77,7 @@ namespace {
   }
   return make_scene_traversal_component(make_scene_traversal_stage_plan(
       scene->geometries.size(), scene->curve_geometries.size(),
-      scene->ooc_accel_cache != nullptr));
+      scene->ooc_accel_cache != nullptr, scene->phasetree_geometries.size()));
 }
 
 class BidirAmbientOcclusionServices final : public shaders::AmbientOcclusionServices {

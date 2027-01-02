@@ -105,6 +105,12 @@ struct CeramicMaterialParams {
     // Spike 7: Optional emission strength for kiln embers & calibration materials
     float emission_strength{0.0f};
 
+    // Optical dispersion & polarized thin-film interference (gems / iridescent glazes)
+    float transmission_weight{0.0f};
+    float thin_film_thickness_nm{0.0f};
+    float thin_film_ior{1.38f};
+    float dispersion_abbe{0.0f};
+
     // Spike 2C: Optional runtime material uniform strip (0 -> exact legacy constant path).
     std::uint64_t uniform_image_id{0u};
 };

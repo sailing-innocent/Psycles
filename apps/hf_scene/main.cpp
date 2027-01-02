@@ -1,8 +1,13 @@
 #include "batch_runner.h"
 #include "scene_loader.h"
 
+#include <psycles/io/lens_prescription.h>
+#include <psycles/render/schedule/path_scheduler.h>
+#include <psycles/scene/compound_lens.h>
+
 #include <charconv>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
@@ -84,6 +89,16 @@ CliOptions parse_cli(int argc, char **argv) {
                          "  --skip-phase-pass       Skip 1-spp box-filtered phase_id diagnostic pass\n"
                          "  --no-material-uniforms  Disable runtime material uniform strips (exact legacy constant reference path)\n"
                          "  --scalar-preview-scenes F1,F2,... Render multiple scalar-edited scenes sequentially in one warm Engine\n"
+                         "  --scheduler NAME        Path scheduler: megakernel|megakernel-per-sample|wavefront|wavefront-graph|wavefront-staged|persistent\n"
+                         "  --frame-capacity N      Override wavefront coroutine frame capacity\n"
+                         "  --no-surface-sort       Disable staged_surface_sorting in coroutine schedulers\n"
+                         "  --no-parallel-surface-tasks Disable parallel scatter/visibility coroutine tasks\n"
+                         "  --use-light-tree        Enable BVH light tree sampling\n"
+                         "  --spectrum NAME         Spectrum mode: srgb|xyz3|hero_4 (auto hero_4 when physical lens requires wavelength)\n"
+                         "  --lens FILE             Physical compound lens prescription (.lensx or PBRT lens file)\n"
+                         "  --lens-diagonal-mm F    Sensor diagonal in mm for physical lens (default: from Scene IR camera)\n"
+                         "  --lens-focus-m F        Focus distance in meters for physical lens (default: camera focus/target dist)\n"
+                         "  --lens-stop-mm F        Aperture stop diameter in mm for physical lens (default: wide open)\n"
                       << apps::device_help;
             std::exit(0);
         } else if (key == "--scene") { o.scene_path = fs::path{arg()}; }
@@ -136,6 +151,16 @@ CliOptions parse_cli(int argc, char **argv) {
         else if (key == "--pt-eval-server") { o.pt_eval_server = true; }
         else if (key == "--disable-mesh-emission") { o.disable_mesh_emission = true; }
         else if (key == "--box-filter") { o.box_filter = true; }
+        else if (key == "--scheduler") { o.scheduler = std::string{arg()}; }
+        else if (key == "--frame-capacity") { o.frame_capacity = parse_num<std::uint32_t>(arg()); }
+        else if (key == "--no-surface-sort") { o.staged_surface_sorting = false; }
+        else if (key == "--no-parallel-surface-tasks") { o.parallel_surface_tasks = false; }
+        else if (key == "--use-light-tree") { o.use_light_tree = true; }
+        else if (key == "--spectrum") { o.spectrum = std::string{arg()}; }
+        else if (key == "--lens") { o.lens_file = fs::path{arg()}; }
+        else if (key == "--lens-diagonal-mm") { o.lens_diagonal_mm = std::stof(std::string{arg()}); }
+        else if (key == "--lens-focus-m") { o.lens_focus_m = std::stof(std::string{arg()}); }
+        else if (key == "--lens-stop-mm") { o.lens_stop_mm = std::stof(std::string{arg()}); }
         else if (key == "--scalar-preview-scenes") {
             const auto sv = arg();
             for (std::size_t pos = 0u; pos < sv.size();) {
@@ -163,6 +188,12 @@ CliOptions parse_cli(int argc, char **argv) {
         o.mode != "glaze06_bsdf" && o.mode != "glaze06_zones") {
         throw std::runtime_error{"unsupported --mode: " + o.mode};
     }
+    if (!render::parse_path_scheduler(o.scheduler).has_value()) {
+        throw std::runtime_error{"unsupported --scheduler: " + o.scheduler};
+    }
+    if (!o.spectrum.empty() && o.spectrum != "srgb" && o.spectrum != "xyz3" && o.spectrum != "hero_4") {
+        throw std::runtime_error{"unsupported --spectrum (expected srgb, xyz3, or hero_4): " + o.spectrum};
+    }
     return o;
 }
 
@@ -176,7 +207,62 @@ int main(int argc, char **argv) try {
 
     auto loaded = load_hf_scene_ir(
         o.scene_path, o.mode, o.camera_name, o.height, o.use_material_uniforms, o.disable_mesh_emission);
+    const std::uint32_t width = o.width.value_or(loaded.default_width);
     const std::uint32_t height = o.height.value_or(loaded.default_height);
+
+    // Optional physical compound lens calibration (.lensx or PBRT lens prescription)
+    fs::path eff_lens_path = o.lens_file;
+    if (eff_lens_path.empty() && !loaded.default_lens_file.empty()) {
+        eff_lens_path = fs::path{loaded.default_lens_file};
+        if (eff_lens_path.is_relative()) {
+            eff_lens_path = o.scene_path.parent_path() / eff_lens_path;
+        }
+    }
+    if (!eff_lens_path.empty()) {
+        const float diag_mm = o.lens_diagonal_mm.value_or(loaded.default_sensor_diagonal_mm);
+        const float focus_m = o.lens_focus_m.value_or(loaded.default_focus_distance_m);
+        const float stop_mm = o.lens_stop_mm.value_or(
+            loaded.default_lens_stop_mm > 0.0f ? loaded.default_lens_stop_mm : 100.0f);
+        auto lens = std::make_shared<CompoundLens>(
+            io::load_lens_prescription(eff_lens_path, diag_mm, focus_m, stop_mm));
+        if (!lens->valid()) {
+            throw std::runtime_error{"Invalid compound lens prescription: " + eff_lens_path.string()};
+        }
+        const float focal_mm = 1000.0f * lens->effective_focal_length;
+        const float aspect = static_cast<float>(width) / static_cast<float>(std::max(height, 1u));
+        const float sensor_h_mm = diag_mm / std::hypot(1.0f, aspect);
+        const float sensor_w_mm = sensor_h_mm * aspect;
+        auto apply_lens = [&](SceneSnapshot &sn) {
+            for (auto &[_, c] : sn.cameras) {
+                c.model.kind = CameraModelKind::compound_lens;
+                c.model.compound_lens = lens;
+                c.focal_distance = focus_m;
+                c.sensor = CameraSensor{
+                    .lens_mm = focal_mm, .width_mm = sensor_w_mm, .height_mm = sensor_h_mm};
+                c.horizontal_field_of_view = 2.0f * std::atan(0.5f * sensor_w_mm / std::max(focal_mm, 1.0e-3f));
+                c.field_of_view = 2.0f * std::atan(0.5f * sensor_h_mm / std::max(focal_mm, 1.0e-3f));
+            }
+        };
+        apply_lens(loaded.beauty_scene);
+        apply_lens(loaded.phase_diag_scene);
+        apply_lens(loaded.sculpt_diag_scene);
+        apply_lens(loaded.groove_diag_scene);
+        o.lens_file = eff_lens_path;
+        if (lens->needs_wavelength() && o.spectrum.empty()) {
+            o.spectrum = "hero_4";
+        } else if (lens->needs_wavelength() && o.spectrum == "srgb") {
+            throw std::runtime_error{
+                "Wavelength-dependent physical lens requires --spectrum xyz3 or hero_4 (got srgb)"};
+        }
+        std::cout << "PSYCLES_CAMERA_MODEL compound_lens"
+                  << " file=" << eff_lens_path.filename().string()
+                  << " efl_mm=" << focal_mm
+                  << " diag_mm=" << diag_mm
+                  << " focus_m=" << focus_m
+                  << " stop_mm=" << stop_mm
+                  << " wavelength_dependent=" << (lens->needs_wavelength() ? "true" : "false")
+                  << " spectrum=" << (o.spectrum.empty() ? "srgb" : o.spectrum) << "\n";
+    }
 
     // Apply optional raymarching overrides (e.g. dense-step oracle audit) identically to all scenes
     if (o.step_relax || o.max_steps || o.refine_steps) {

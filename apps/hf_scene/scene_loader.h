@@ -34,6 +34,10 @@ struct LoadedHfScene {
     std::uint32_t default_transmission_bounces{6u};
     float exposure_ev{0.0f};
     std::uint32_t emissive_mesh_faces{0u};
+    float default_sensor_diagonal_mm{41.30678f};
+    float default_focus_distance_m{2.0f};
+    std::string default_lens_file;
+    float default_lens_stop_mm{0.0f};
 };
 
 [[nodiscard]] bool is_env_diag_mode(const std::string &mode) noexcept;

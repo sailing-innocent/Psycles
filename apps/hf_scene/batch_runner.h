@@ -44,6 +44,16 @@ struct CliOptions {
     std::optional<float> step_relax;
     std::optional<std::uint32_t> max_steps;
     std::optional<std::uint32_t> refine_steps;
+    std::string scheduler{"megakernel"};                  // megakernel|megakernel-per-sample|wavefront|wavefront-graph|wavefront-staged|persistent
+    std::optional<std::uint32_t> frame_capacity;          // optional wavefront coroutine frame capacity
+    bool staged_surface_sorting{true};
+    bool parallel_surface_tasks{true};
+    bool use_light_tree{false};
+    std::string spectrum;                                 // "" (default srgb, or auto hero_4 for physical lens) | srgb | xyz3 | hero_4
+    std::filesystem::path lens_file;                      // optional physical compound lens (.lensx or PBRT)
+    std::optional<float> lens_diagonal_mm;
+    std::optional<float> lens_focus_m;
+    std::optional<float> lens_stop_mm;
 };
 
 void write_pass_pfm(

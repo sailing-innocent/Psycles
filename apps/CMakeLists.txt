@@ -38,7 +38,7 @@ psycles_render_app(psycles_render_hf_scene "${_psycles_json_target}"
     hf_scene/scene_loader.cpp
     hf_scene/batch_runner.cpp
     hf_scene/main.cpp)
-target_link_libraries(psycles_render_hf_scene PRIVATE Psycles::host_sensors)
+target_link_libraries(psycles_render_hf_scene PRIVATE Psycles::host_sensors Psycles::lens_io)
 
 if(TARGET OpenImageIO::OpenImageIO)
     target_link_libraries(psycles_render_pbrt_scene PRIVATE OpenImageIO::OpenImageIO)

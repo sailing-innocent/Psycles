@@ -192,6 +192,10 @@ namespace fs = std::filesystem;
         p.coat_roughness = opt_float(mv, "coat_roughness", p.coat_roughness);
         p.coat_ior = opt_float(mv, "coat_ior", p.coat_ior);
         p.emission_strength = opt_float(mv, "emission_strength", p.emission_strength);
+        p.transmission_weight = opt_float(mv, "transmission_weight", p.transmission_weight);
+        p.thin_film_thickness_nm = opt_float(mv, "thin_film_thickness_nm", p.thin_film_thickness_nm);
+        p.thin_film_ior = opt_float(mv, "thin_film_ior", p.thin_film_ior);
+        p.dispersion_abbe = opt_float(mv, "dispersion_abbe", p.dispersion_abbe);
         p.use_mesh_attrs = opt_bool(mv, "use_mesh_attrs", p.use_mesh_attrs);
         if (yyjson_val *craft = yyjson_obj_get(mv, "craft"); craft && yyjson_is_obj(craft)) {
             p.grain_scale = opt_float(craft, "grain_scale", p.grain_scale);
@@ -433,7 +437,8 @@ namespace fs = std::filesystem;
                 (mp.archetype == "MAT_AGED_WOOD" || mp.archetype == "MAT_LIME_PLASTER" ||
                  mp.archetype == "MAT_KILN_BRICK" || mp.archetype == "MAT_BLUE_TILE" ||
                  mp.archetype == "MAT_LEAF_GOLD" || mp.archetype == "MAT_BAMBOO" ||
-                 mp.archetype == "MAT_EMISSIVE_EMBER" || mp.archetype == "MAT_CALIBRATION");
+                 mp.archetype == "MAT_EMISSIVE_EMBER" || mp.archetype == "MAT_CALIBRATION" ||
+                 mp.archetype == "MAT_GEM_CRYSTAL");
 
             if (is_flat_mat) {
                 // Spike 08 §5.3 Step B: disable micro-normals across ALL materials!
@@ -516,6 +521,7 @@ namespace fs = std::filesystem;
             mdesc.name = mname;
             mdesc.shader = std::move(sg);
             mdesc.emission_sampling = em_samp;
+            mdesc.dispersion_abbe = mp.dispersion_abbe;
             out.beauty_scene.materials.emplace(mit->second, std::move(mdesc));
             mat_emitted[mname] = true;
         }
@@ -1424,8 +1430,20 @@ namespace fs = std::filesystem;
     cam.near_clip = opt_float(cam_val, "near_clip_m", 0.01f);
     cam.far_clip = opt_float(cam_val, "far_clip_m", 260.0f);
     cam.aperture_radius = opt_float(cam_val, "aperture_radius_m", 0.0f);
-    cam.focal_distance = opt_float(cam_val, "focus_distance_m", 2.0f);
+    const Vec3f cam_delta = {
+        cam_tgt_p.x - cam_pos_p.x, cam_tgt_p.y - cam_pos_p.y, cam_tgt_p.z - cam_pos_p.z};
+    const float auto_dist = std::max(
+        0.05f, std::sqrt(cam_delta.x * cam_delta.x + cam_delta.y * cam_delta.y + cam_delta.z * cam_delta.z));
+    cam.focal_distance = opt_float(cam_val, "focus_distance_m", auto_dist);
     cam.aperture_blades = static_cast<std::uint32_t>(std::max(opt_int(cam_val, "aperture_blades", 0), 0));
+
+    const float sensor_w_mm = opt_float(cam_val, "sensor_width_mm", 36.0f);
+    const float sensor_h_mm = opt_float(cam_val, "sensor_height_mm", 20.25f);
+    out.default_sensor_diagonal_mm = opt_float(
+        cam_val, "lens_diagonal_mm", std::hypot(sensor_w_mm, sensor_h_mm));
+    out.default_focus_distance_m = cam.focal_distance;
+    out.default_lens_file = opt_str(cam_val, "lens_file", "");
+    out.default_lens_stop_mm = opt_float(cam_val, "lens_stop_mm", 0.0f);
 
     const CameraId cid{next_id++};
     out.beauty_scene.cameras.emplace(cid, cam);

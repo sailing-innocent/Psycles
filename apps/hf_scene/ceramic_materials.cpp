@@ -1977,6 +1977,25 @@ ShaderGraph build_ceramic_material_graph(const CeramicMaterialParams &params) {
         g.set_root(ShaderDomain::surface, OutputRef{mix_s, "Closure"});
         return g;
     }
+    if (params.archetype == "MAT_GEM_CRYSTAL") {
+        ShaderGraph g;
+        const auto bsdf = g.add_node(node_type::principled_bsdf, "GemCrystalPrincipled");
+        check(g.set_input(bsdf, "BaseColor", SocketValue::color(params.base_color)) &&
+                  g.set_input(bsdf, "Metallic", SocketValue::floating(params.metallic)) &&
+                  g.set_input(bsdf, "Roughness", SocketValue::floating(params.roughness)) &&
+                  g.set_input(bsdf, "IOR", SocketValue::floating(std::max(params.ior, 1.01f))) &&
+                  g.set_input(bsdf, "SpecularIORLevel", SocketValue::floating(params.specular_ior_level)) &&
+                  g.set_input(bsdf, "TransmissionWeight", SocketValue::floating(
+                      params.transmission_weight > 0.0f ? params.transmission_weight : 1.0f)) &&
+                  g.set_input(bsdf, "CoatWeight", SocketValue::floating(params.coat_weight)) &&
+                  g.set_input(bsdf, "CoatRoughness", SocketValue::floating(params.coat_roughness)) &&
+                  g.set_input(bsdf, "CoatIOR", SocketValue::floating(params.coat_ior)) &&
+                  g.set_input(bsdf, "ThinFilmThickness", SocketValue::floating(params.thin_film_thickness_nm)) &&
+                  g.set_input(bsdf, "ThinFilmIOR", SocketValue::floating(params.thin_film_ior)),
+              "gem_crystal_bsdf");
+        g.set_root(ShaderDomain::surface, OutputRef{bsdf, "Closure"});
+        return g;
+    }
     if (params.archetype == "MAT_REPAIR_PAINT") {
         return params.uniform_image_id != 0u
             ? build_repair_paint_graph_uniform(params)

@@ -122,10 +122,22 @@ int run_hf_render_pipeline(
     const std::uint32_t spp = o.spp.value_or(loaded.default_spp);
     const std::uint32_t seed = o.seed.value_or(loaded.default_seed);
     const std::uint32_t max_bounces = o.max_bounces.value_or(loaded.default_max_bounces);
+    const std::string eff_spectrum = o.spectrum.empty() ? std::string{"srgb"} : o.spectrum;
 
     EngineConfig cfg{};
+    if (const auto sched = parse_path_scheduler(o.scheduler)) {
+        cfg.scheduler = *sched;
+    } else {
+        throw std::runtime_error{"Unknown path scheduler: " + o.scheduler};
+    }
+    if (o.frame_capacity) {
+        cfg.wavefront_frame_capacity = *o.frame_capacity;
+    }
+    cfg.staged_surface_sorting = o.staged_surface_sorting;
+    cfg.parallel_surface_tasks = o.parallel_surface_tasks;
     const std::uint32_t chunk_spp = std::max(1u, std::min(spp, o.chunk_spp.value_or(8u)));
-    cfg.batch_film.samples = chunk_spp;
+    cfg.batch_film.samples = (chunk_spp == spp) ? spp : 0u;
+    apply_psycles_env_overrides(cfg);
     Engine engine{device, cfg};
 
     auto render_chunked = [&](scene::RenderSession &sess, io::MemoryOutputSink &dst_sink) {
@@ -159,8 +171,9 @@ int run_hf_render_pipeline(
     settings.integrator.transmission_bounces = use_box_diag ? 0u : std::min(max_bounces, loaded.default_transmission_bounces);
     settings.integrator.sample_clamp_indirect = 10.0f;
     settings.integrator.filter_glossy = 0.5f;
-    settings.integrator.use_light_tree = false;
+    settings.integrator.use_light_tree = o.use_light_tree;
     settings.integrator.direct_light_sampling = DirectLightSampling::multiple_importance_sampling;
+    settings.integrator.spectrum.plugin_name = eff_spectrum;
     if (o.minimal_passes) {
         settings.passes = {{PassKind::combined, "combined", "", 4u}};
     } else {
@@ -297,6 +310,7 @@ int run_hf_render_pipeline(
         diag_settings.integrator.max_bounces = 0u;
         diag_settings.integrator.diffuse_bounces = 0u;
         diag_settings.integrator.glossy_bounces = 0u;
+        diag_settings.integrator.spectrum.plugin_name = eff_spectrum;
         diag_settings.passes = {{PassKind::combined, "phase_id", "", 4u}};
 
         for (std::size_t fi = 0u; fi < o.turntable_angles_deg.size(); ++fi) {
@@ -421,6 +435,7 @@ int run_hf_render_pipeline(
         diag_settings.integrator.max_bounces = 0u;
         diag_settings.integrator.diffuse_bounces = 0u;
         diag_settings.integrator.glossy_bounces = 0u;
+        diag_settings.integrator.spectrum.plugin_name = eff_spectrum;
         diag_settings.passes = {{PassKind::combined, "phase_id", "", 4u}};
         auto diag_session = engine.create_session(*diag_compiled.scene, diag_settings);
         io::MemoryOutputSink diag_sink;
@@ -484,6 +499,9 @@ int run_hf_render_pipeline(
            << "  \"scene_id\": \"" << loaded.scene_id << "\",\n"
            << "  \"camera\": \"" << loaded.camera_name << "\",\n"
            << "  \"backend\": \"" << o.devices.backend << "\",\n"
+           << "  \"scheduler\": \"" << path_scheduler_name(cfg.scheduler) << "\",\n"
+           << "  \"spectrum\": \"" << eff_spectrum << "\",\n"
+           << "  \"lens\": \"" << o.lens_file.filename().string() << "\",\n"
            << "  \"mode\": \"" << o.mode << "\",\n"
            << "  \"width\": " << width << ",\n"
            << "  \"height\": " << height << ",\n"
@@ -504,6 +522,9 @@ int run_hf_render_pipeline(
     std::cout << "[psycles_render_hf_scene] OK scene=" << loaded.scene_id
               << " cam=" << loaded.camera_name
               << " backend=" << o.devices.backend
+              << " scheduler=" << path_scheduler_name(cfg.scheduler)
+              << " spectrum=" << eff_spectrum
+              << (o.lens_file.empty() ? "" : (" lens=" + o.lens_file.filename().string()))
               << " mode=" << o.mode
               << " " << width << "x" << height << "@" << spp << "spp"
               << " compile=" << compile_s << "s render=" << render_s << "s"
