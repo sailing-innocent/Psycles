@@ -44,7 +44,7 @@ struct CliOptions {
     std::optional<float> step_relax;
     std::optional<std::uint32_t> max_steps;
     std::optional<std::uint32_t> refine_steps;
-    std::string scheduler{"megakernel"};                  // megakernel|megakernel-per-sample|wavefront|wavefront-graph|wavefront-staged|persistent
+    std::string scheduler{"wavefront-staged"};            // megakernel|megakernel-per-sample|wavefront|wavefront-graph|wavefront-staged|persistent
     std::optional<std::uint32_t> frame_capacity;          // optional wavefront coroutine frame capacity
     bool staged_surface_sorting{true};
     bool parallel_surface_tasks{true};

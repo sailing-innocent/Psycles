@@ -73,7 +73,7 @@ CliOptions parse_cli(int argc, char **argv) {
         };
         if (key == "--help" || key == "-h") {
             std::cout << "psycles_render_hf_scene --scene FILE.hf_scene.json [options]\n"
-                         "  --backend cuda|vk       Luisa backend (default: cuda)\n"
+                         "  --backend vk|cuda       Luisa backend (default: vk; Vulkan XIR-SPIRV)\n"
                          "  --mode beauty|clay      Material mode (default: beauty)\n"
                          "  --camera NAME           Override camera from Scene IR cameras map\n"
                          "  --width N --height N    Override render resolution\n"
@@ -89,7 +89,7 @@ CliOptions parse_cli(int argc, char **argv) {
                          "  --skip-phase-pass       Skip 1-spp box-filtered phase_id diagnostic pass\n"
                          "  --no-material-uniforms  Disable runtime material uniform strips (exact legacy constant reference path)\n"
                          "  --scalar-preview-scenes F1,F2,... Render multiple scalar-edited scenes sequentially in one warm Engine\n"
-                         "  --scheduler NAME        Path scheduler: megakernel|megakernel-per-sample|wavefront|wavefront-graph|wavefront-staged|persistent\n"
+                         "  --scheduler NAME        Path scheduler (default: wavefront-staged): megakernel|megakernel-per-sample|wavefront|wavefront-graph|wavefront-staged|persistent\n"
                          "  --frame-capacity N      Override wavefront coroutine frame capacity\n"
                          "  --no-surface-sort       Disable staged_surface_sorting in coroutine schedulers\n"
                          "  --no-parallel-surface-tasks Disable parallel scatter/visibility coroutine tasks\n"
@@ -173,7 +173,7 @@ CliOptions parse_cli(int argc, char **argv) {
         }
         else { throw std::runtime_error{"unknown option: " + std::string{key}}; }
     }
-    if (o.devices.backend.empty()) { o.devices.backend = "cuda"; }
+    if (o.devices.backend.empty()) { o.devices.backend = "vk"; }
     if (o.devices.list_devices) { return o; }
     if (o.scene_path.empty()) {
         throw std::runtime_error{"--scene FILE.hf_scene.json is required"};
